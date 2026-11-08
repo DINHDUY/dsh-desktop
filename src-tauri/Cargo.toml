@@ -1,0 +1,21 @@
+[package]
+name = "sandbox-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+native-smoke = []
+
+[build-dependencies]
+tauri-build = { version = "=2.7.4", features = [] }
+
+[dependencies]
+sandbox-controller = { path = "../crates/controller" }
+tauri = { version = "=2.12.5", features = [] }
+tauri-plugin-single-instance = "=2.5.5"
+tauri-plugin-updater = "=2.14.1"
+tokio.workspace = true
+tokio-util.workspace = true
+serde_json.workspace = true

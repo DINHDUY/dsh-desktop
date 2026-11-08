@@ -1,0 +1,212 @@
+import { createHash, createPublicKey, verify } from "node:crypto";
+import { createReadStream } from "node:fs";
+import {
+  copyFile,
+  mkdir,
+  readFile,
+  readdir,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const project = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const targets = [
+  "darwin-aarch64",
+  "darwin-x86_64",
+  "windows-x86_64",
+  "linux-aarch64",
+  "linux-x86_64",
+];
+/** Verify Tauri/minisign artifact bytes, global signature and signed version before publishing. */
+export async function verifyArtifact(
+  file,
+  signatureText,
+  publicKeyText,
+  version,
+) {
+  const keyLines = Buffer.from(publicKeyText, "base64")
+    .toString("utf8")
+    .trim()
+    .split(/\r?\n/u);
+  const lines = Buffer.from(signatureText, "base64")
+    .toString("utf8")
+    .trim()
+    .split(/\r?\n/u);
+  const key = Buffer.from(keyLines[1] || "", "base64");
+  const signature = Buffer.from(lines[1] || "", "base64");
+  if (
+    key.length !== 42 ||
+    signature.length !== 74 ||
+    key.subarray(0, 2).toString() !== "Ed" ||
+    signature.subarray(0, 2).toString() !== "ED" ||
+    !key.subarray(2, 10).equals(signature.subarray(2, 10)) ||
+    !lines[2]?.startsWith("trusted comment: ")
+  )
+    throw new Error("Invalid native signing key or signature format");
+  const publicKey = createPublicKey({
+    key: Buffer.concat([
+      Buffer.from("302a300506032b6570032100", "hex"),
+      key.subarray(10),
+    ]),
+    format: "der",
+    type: "spki",
+  });
+  const hash = createHash("blake2b512");
+  for await (const bytes of createReadStream(file)) hash.update(bytes);
+  const comment = lines[2].slice("trusted comment: ".length);
+  const global = Buffer.from(lines[3] || "", "base64");
+  if (
+    !verify(null, hash.digest(), publicKey, signature.subarray(10)) ||
+    !verify(
+      null,
+      Buffer.concat([signature.subarray(10), Buffer.from(comment)]),
+      publicKey,
+      global,
+    )
+  )
+    throw new Error("Native updater artifact signature is invalid");
+  const signedVersion = comment
+    .split("\t")
+    .find((part) => part.startsWith("version:"))
+    ?.slice(8);
+  if (signedVersion !== version)
+    throw new Error(
+      "Native updater signature does not bind the announced version",
+    );
+}
+async function files(directory) {
+  const result = [];
+  for (const item of await readdir(directory, { withFileTypes: true })) {
+    const path = join(directory, item.name);
+    if (item.isDirectory() && !item.name.endsWith(".app"))
+      result.push(...(await files(path)));
+    else if (item.isFile()) result.push(path);
+  }
+  return result;
+}
+export async function collect(
+  directory,
+  destination,
+  target,
+  publicKey,
+  version,
+) {
+  if (!targets.includes(target))
+    throw new Error("Unsupported native release target");
+  const paths = await files(directory);
+  const extension = target.startsWith("darwin")
+    ? ".app.tar.gz"
+    : target.startsWith("windows")
+      ? ".exe"
+      : ".AppImage";
+  const candidates = paths.filter(
+    (file) => file.endsWith(extension) && paths.includes(`${file}.sig`),
+  );
+  if (candidates.length !== 1)
+    throw new Error(
+      "Each native target requires exactly one signed updater artifact",
+    );
+  await mkdir(destination, { recursive: true });
+  const updater = candidates[0];
+  if ((await stat(updater)).size >= 2 * 1024 * 1024 * 1024)
+    throw new Error(
+      "Native updater artifact exceeds GitHub's per-asset size limit",
+    );
+  const signature = (await readFile(`${updater}.sig`, "utf8")).trim();
+  await verifyArtifact(updater, signature, publicKey, version);
+  const name = `DeepSeek-sandbox-${version}-${target}${extension}`;
+  await copyFile(updater, join(destination, name));
+  await copyFile(`${updater}.sig`, join(destination, `${name}.sig`));
+  for (const file of paths.filter((p) => /\.(dmg|deb|rpm|msi)$/u.test(p))) {
+    await copyFile(
+      file,
+      join(
+        destination,
+        `DeepSeek-sandbox-${version}-${target}-${basename(file)}`,
+      ),
+    );
+  }
+  await writeFile(
+    join(destination, `${target}.json`),
+    JSON.stringify({
+      target,
+      version,
+      file: name,
+      signature,
+      bytes: (await stat(updater)).size,
+    }),
+  );
+}
+export async function metadata(
+  directory,
+  destination,
+  publicKey,
+  version,
+  baseUrl,
+) {
+  if (new URL(baseUrl).protocol !== "https:")
+    throw new Error("Native release assets require HTTPS");
+  const platforms = {};
+  for (const target of targets) {
+    const record = JSON.parse(
+      await readFile(join(directory, `${target}.json`), "utf8"),
+    );
+    if (
+      record.target !== target ||
+      record.version !== version ||
+      basename(record.file) !== record.file ||
+      (await stat(join(directory, record.file))).size !== record.bytes
+    )
+      throw new Error("Incomplete native release identity");
+    await verifyArtifact(
+      join(directory, record.file),
+      record.signature,
+      publicKey,
+      version,
+    );
+    platforms[target] = {
+      url: `${baseUrl.replace(/\/$/u, "")}/${encodeURIComponent(record.file)}`,
+      signature: record.signature,
+    };
+  }
+  await mkdir(dirname(destination), { recursive: true });
+  await writeFile(
+    destination,
+    JSON.stringify({
+      version,
+      notes: "Desktop update",
+      pub_date: new Date().toISOString(),
+      platforms,
+    }),
+  );
+}
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const version = JSON.parse(
+    await readFile(join(project, "package.json"), "utf8"),
+  ).version;
+  const publicKey = process.env.DSH_NATIVE_PUBLIC_KEY;
+  if (!publicKey) throw new Error("DSH_NATIVE_PUBLIC_KEY is required");
+  if (process.argv[2] === "collect")
+    await collect(
+      join(project, "target/release/bundle"),
+      join(project, "dist/native"),
+      process.env.DSH_NATIVE_TARGET,
+      publicKey,
+      version,
+    );
+  else if (process.argv[2] === "metadata")
+    await metadata(
+      resolve(process.argv[3]),
+      join(project, "dist/native-channel.json"),
+      publicKey,
+      version,
+      process.env.DSH_NATIVE_ASSET_BASE_URL ||
+        `https://github.com/${process.env.DSH_GITHUB_OWNER}/${process.env.DSH_GITHUB_REPOSITORY}/releases/download/v${version}`,
+    );
+  else
+    throw new Error(
+      "Use native-release.mjs collect|metadata <artifact-directory>",
+    );
+}

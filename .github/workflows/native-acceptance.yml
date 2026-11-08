@@ -1,0 +1,72 @@
+name: Real native acceptance
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: dsh-macos-arm64
+            platform: linux/arm64
+          - runner: dsh-macos-amd64
+            platform: linux/amd64
+          - runner: dsh-windows-amd64
+            platform: linux/amd64
+          - runner: dsh-linux-amd64
+            platform: linux/amd64
+          - runner: dsh-linux-arm64
+            platform: linux/arm64
+    runs-on: [self-hosted, "${{ matrix.runner }}"]
+    environment: ${{ matrix.runner }}
+    env:
+      DSH_IMAGE_PLATFORM: ${{ matrix.platform }}
+      DSH_DEVELOPMENT: "1"
+      DSH_TEST_CONNECTION: ${{ vars.DSH_TEST_CONNECTION }}
+      DSH_TEST_PODMAN: ${{ vars.DSH_TEST_PODMAN }}
+      DSH_TEST_PROVIDER: ${{ vars.DSH_TEST_PROVIDER }}
+      DSH_PODMAN_CONNECTION: ${{ vars.DSH_TEST_CONNECTION }}
+      CONTAINER_CONNECTION: ${{ vars.DSH_TEST_CONNECTION }}
+      DSH_DEVELOPMENT_IMAGE: localhost/dsh-native-ci:${{ github.run_id }}-${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Require an immutable sandbox source revision
+        shell: bash
+        env:
+          DSH_SANDBOX_REVISION: ${{ vars.DSH_SANDBOX_REVISION }}
+        run: |
+          [[ "$DSH_SANDBOX_REVISION" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ vars.DSH_SANDBOX_REPOSITORY }}
+          ref: ${{ vars.DSH_SANDBOX_REVISION }}
+          path: source-sandbox
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version-file: .node-version
+      - name: Build tools and pre-provisioned runtime validation
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+          npm install --global pnpm@12.18.0
+          pnpm install --frozen-lockfile
+      - name: Source image build
+        shell: bash
+        run: '"${DSH_TEST_PODMAN:-podman}" build --platform "$DSH_IMAGE_PLATFORM" --tag "$DSH_DEVELOPMENT_IMAGE" source-sandbox'
+      - name: Package and exercise the real runtime
+        env:
+          DSH_COMPOSE_SOURCE: source-sandbox/podman-compose.yml
+        run: |
+          pnpm resources:prepare
+          pnpm test:podman
+          pnpm test:native
+      - name: Remove this run's source-image tag
+        if: always()
+        shell: bash
+        run: '"${DSH_TEST_PODMAN:-podman}" image rm "$DSH_DEVELOPMENT_IMAGE"'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: native-evidence-${{ matrix.runner }}
+          path: test-results/native/

@@ -1,0 +1,139 @@
+:root {
+  color-scheme: light dark;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: light-dark(#f6f7f9, #14171d);
+  color: light-dark(#202630, #eef0f5);
+  font-synthesis: none;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+}
+main {
+  min-height: 100vh;
+  display: grid;
+  align-items: center;
+  padding: 40px 24px;
+}
+.setup {
+  width: min(100%, 600px);
+  margin-inline: auto;
+}
+.eyebrow,
+.subtitle,
+#release,
+#updates {
+  color: light-dark(#555d6b, #b1b8c5);
+  line-height: 1.5;
+}
+.eyebrow {
+  font-size: 13px;
+  margin-bottom: 12px;
+}
+h1 {
+  font-size: 32px;
+  font-weight: 500;
+  margin: 0 0 16px;
+}
+h2 {
+  font-size: 17px;
+  font-weight: 500;
+  margin: 0;
+}
+.subtitle {
+  margin-bottom: 32px;
+}
+.notice {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  padding: 20px;
+  border: 1px solid light-dark(#d9dee6, #38404d);
+  border-radius: 12px;
+}
+.indicator {
+  width: 10px;
+  height: 10px;
+  flex: none;
+  border-radius: 50%;
+  background: light-dark(#3c5c9e, #90b4fc);
+}
+#release {
+  font-size: 13px;
+  margin: 6px 0 0;
+}
+#release:empty {
+  display: none;
+}
+#error {
+  color: light-dark(#9c2437, #ffb2bf);
+  background: light-dark(#fff0f2, #3a2027);
+  border-radius: 8px;
+  padding: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.actions {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 20px 0;
+}
+button {
+  font: inherit;
+  font-size: 14px;
+  padding: 11px 16px;
+  border: 1px solid light-dark(#b9c3d2, #566278);
+  border-radius: 8px;
+  color: inherit;
+  background: light-dark(#fff, #202631);
+  cursor: pointer;
+}
+button:hover {
+  background: light-dark(#e9edf5, #2c3545);
+}
+button:disabled {
+  opacity: 0.55;
+  cursor: progress;
+}
+:focus-visible {
+  outline: 3px solid light-dark(#476cae, #9dbeff);
+  outline-offset: 3px;
+}
+hr {
+  border: 0;
+  border-top: 1px solid light-dark(#d9dee6, #38404d);
+  margin-top: 30px;
+}
+.background {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  font-size: 14px;
+  line-height: 1.5;
+  margin-top: 28px;
+}
+input {
+  margin: 4px 0 0;
+  accent-color: #507bc3;
+  flex: none;
+}
+[hidden] {
+  display: none;
+}
+@media (max-width: 480px) {
+  main {
+    padding: 28px 18px;
+  }
+  h1 {
+    font-size: 28px;
+  }
+  .actions {
+    gap: 8px;
+  }
+  button {
+    flex: 1 1 auto;
+  }
+}

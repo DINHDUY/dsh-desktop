@@ -1,0 +1,38 @@
+# DeepSeek sandbox desktop
+
+A Tauri application that starts an app-owned Podman sandbox and opens its existing authenticated web interface. The native controller owns runtime setup, resource isolation, image archives and recovery. The container WebView has no native commands; the bundled startup interface owns setup controls.
+
+The icon reuses the existing DeepSeek Harness artwork. Its [MIT notice](resources/notices/DeepSeek-MIT.txt) is included in application resources; standalone runtime helpers carry their own sources and notices.
+
+This repository is independent of the parent Harness checkout. Use this directory's scripts and lockfiles. Development/release preparation reads [the sibling sandbox compose](../deepseek-sandbox/podman-compose.yml); installed applications use packaged resources. The [implementation plan](docs/PLAN.md) remains the acceptance criteria. [Implementation status](docs/STATUS.md) distinguishes tested behavior from remaining release requirements.
+
+## Build and checks
+
+Use Rust 1.99.1, Node 26.13.0 and pnpm 12.18.0. Install pnpm with `npm install --global pnpm@12.18.0`, then `pnpm install --frozen-lockfile`. Rust's pinned toolchain installs through rustup. macOS requires Xcode command-line tools; Windows requires MSVC C++ build tools and WebView2; Linux requires WebKitGTK 4.1, appindicator, librsvg and patchelf development packages. The [CI matrix](.github/workflows/checks.yml) uses the same commands.
+
+| Command                  | Evidence                                                                                          |
+| ------------------------ | ------------------------------------------------------------------------------------------------- |
+| `pnpm format:check`      | Frontend/configuration and Rust formatting                                                        |
+| `pnpm lint`              | Biome and all-workspace Clippy with warnings rejected                                             |
+| `pnpm typecheck`         | Strict TypeScript and both Rust workspace packages                                                |
+| `pnpm test`              | Deterministic frontend and native controller tests                                                |
+| `pnpm build`             | Frontend production assets and native debug application                                           |
+| `pnpm check`             | The five checks above, noninteractive                                                             |
+| `pnpm test:ui`           | Browser startup-interface behavior; install Chromium with `pnpm exec playwright install chromium` |
+| `pnpm test:podman`       | Real isolated archive import, authentication, restart and volume recovery                         |
+| `pnpm test:native`       | Real Tauri container WebView and native permission-denial smoke                                   |
+| `pnpm runtime:prepare`   | Standalone compose helper, bundled Python, checksum-locked sources and notices                    |
+| `pnpm runtime:configure` | Apply trusted runtime delivery from `.env` for development                                        |
+| `pnpm docs:check`        | Local documentation links and whitespace                                                          |
+
+For a development image bundle with a provisioned Podman connection and the sibling harness image already built, run `DSH_DEVELOPMENT=1 DSH_IMAGE_PLATFORM=linux/arm64 pnpm resources:prepare` (use `linux/amd64` on x64). Set `DSH_PODMAN_CONNECTION` explicitly for build-time image operations. Configure trusted runtime delivery with `DSH_RUNTIME_MANIFEST_FILE` and `pnpm runtime:configure`; the desktop creates its own machine instead of selecting the build connection. Start development with `pnpm dev`. Release preparation requires immutable GHCR references; `pnpm build:installer` runs archive and release-input gates before Tauri packaging. [Release preparation](docs/RELEASE.md) describes configuration and signing.
+
+## Runtime and data
+
+The desktop selects Podman 6.1.x and podman-compose 1.6.0 explicitly. It verifies and installs a matching packaged helper without network access, or selects the configured verified tools distribution. macOS/Windows use a dedicated rootless machine; Linux requires rootless Podman. Compose substitutes only desktop images, loopback binding and resource ownership while preserving source restrictions. It omits the source restart policy so window-close shutdown is respected. Startup rejects unsupported effective restrictions, including enabled IPv6 and missing blackhole routes.
+
+Settings, lifecycle journals and session backups live in the OS application-data directory. Recovery image tars live in the OS cache directory. Sessions live in the desktop's labelled named volume, never in the cache. No global image or volume pruning occurs. Closing a window stops owned containers unless background mode is selected; the app leaves machines running to preserve other workloads. A second launch focuses the existing window.
+
+Container updates validate an embedded Ed25519 public key, both coherent architectures, desktop compatibility and monotonic sequence. They stage all images before recording readiness and activate only on startup or explicit restart. Verified local images can stage recovery archives without registry access. Shared image identities count once against retention budgets. Activation stops volume writers and exports a consistent backup. Recovery retains a failed-data copy and restores data before launching the old image set. Failed recovery and missing persistent volumes remain visible; the app refuses empty replacements. Native updates verify downloaded artifacts before stopping the sandbox.
+
+Uninstalling the app does not authorize removing Podman, machines or session volumes. Back up/export sessions first, then identify this installation's owner in application settings before removing any labelled resources. Preserve recovery backups until the restored sessions have been inspected. Private GHCR authentication is not configured; production container packages currently require public access.

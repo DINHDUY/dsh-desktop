@@ -1,0 +1,206 @@
+name: Publish a coherent signed release
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish GHCR images, signed installers and update channels
+        type: boolean
+        required: true
+        default: false
+concurrency:
+  group: signed-release
+  cancel-in-progress: false
+permissions:
+  contents: read
+env:
+  DSH_GITHUB_OWNER: ${{ vars.DSH_GITHUB_OWNER }}
+  DSH_GITHUB_REPOSITORY: ${{ vars.DSH_GITHUB_REPOSITORY }}
+  DSH_RELEASE_VERSION: ${{ vars.DSH_RELEASE_VERSION }}
+  DSH_RELEASE_SEQUENCE: ${{ vars.DSH_RELEASE_SEQUENCE }}
+  DSH_CONTAINER_PUBLIC_KEY: ${{ vars.DSH_CONTAINER_PUBLIC_KEY }}
+  DSH_CONTAINER_UPDATE_URL: ${{ vars.DSH_CONTAINER_UPDATE_URL }}
+  DSH_NATIVE_PUBLIC_KEY: ${{ vars.DSH_NATIVE_PUBLIC_KEY }}
+  DSH_NATIVE_UPDATE_URL: ${{ vars.DSH_NATIVE_UPDATE_URL }}
+jobs:
+  images:
+    if: inputs.publish
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: dsh-linux-amd64
+            architecture: amd64
+          - runner: dsh-linux-arm64
+            architecture: arm64
+    runs-on: [self-hosted, "${{ matrix.runner }}"]
+    environment: ${{ matrix.runner }}
+    env:
+      DSH_IMAGE_PLATFORM: linux/${{ matrix.architecture }}
+      DSH_DEVELOPMENT: "0"
+      DSH_COMPOSE_SOURCE: source-sandbox/podman-compose.yml
+      DSH_TEST_PODMAN: ${{ vars.DSH_TEST_PODMAN }}
+      DSH_PODMAN_CONNECTION: ${{ vars.DSH_TEST_CONNECTION }}
+      CONTAINER_CONNECTION: ${{ vars.DSH_TEST_CONNECTION }}
+      REGISTRY_AUTH_FILE: ${{ runner.temp }}/dsh-release-auth-${{ github.run_id }}-${{ matrix.architecture }}.json
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Require a pinned sandbox source
+        shell: bash
+        env:
+          DSH_SANDBOX_REVISION: ${{ vars.DSH_SANDBOX_REVISION }}
+        run: |
+          [[ "$DSH_SANDBOX_REVISION" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ vars.DSH_SANDBOX_REPOSITORY }}
+          ref: ${{ vars.DSH_SANDBOX_REVISION }}
+          path: source-sandbox
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version-file: .node-version
+      - name: Pinned build tools
+        run: |
+          npm install --global pnpm@12.18.0
+          pnpm install --frozen-lockfile
+      - name: Build, publish by digest and package every runtime image
+        env:
+          DSH_REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DSH_REGISTRY_USER: ${{ github.actor }}
+          DSH_IMAGE_NAME: ${{ vars.DSH_IMAGE_NAME }}
+          DSH_BUILD_SUFFIX: ${{ github.run_id }}
+        run: node scripts/image-release.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: images-${{ matrix.architecture }}
+          path: resources/releases/
+      - name: Remove only release credentials and the build tag
+        if: always()
+        run: node scripts/image-release.mjs cleanup
+  native:
+    needs: images
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: dsh-macos-arm64
+            architecture: arm64
+            target: darwin-aarch64
+            key: MACOS_ARM64
+          - runner: dsh-macos-amd64
+            architecture: amd64
+            target: darwin-x86_64
+            key: MACOS_AMD64
+          - runner: dsh-windows-amd64
+            architecture: amd64
+            target: windows-x86_64
+            key: WINDOWS_AMD64
+          - runner: dsh-linux-amd64
+            architecture: amd64
+            target: linux-x86_64
+            key: LINUX_AMD64
+          - runner: dsh-linux-arm64
+            architecture: arm64
+            target: linux-aarch64
+            key: LINUX_ARM64
+    runs-on: [self-hosted, "${{ matrix.runner }}"]
+    environment: ${{ matrix.runner }}
+    env:
+      DSH_IMAGE_PLATFORM: linux/${{ matrix.architecture }}
+      DSH_NATIVE_TARGET: ${{ matrix.target }}
+      DSH_RUNTIME_JSON: ${{ vars[format('DSH_RUNTIME_{0}', matrix.key)] }}
+      DSH_TEST_PODMAN: ${{ vars.DSH_TEST_PODMAN }}
+      DSH_TEST_PROVIDER: ${{ vars.DSH_TEST_PROVIDER }}
+      DSH_TEST_CONNECTION: ${{ vars.DSH_TEST_CONNECTION }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      DSH_WINDOWS_SIGN_COMMAND: ${{ vars.DSH_WINDOWS_SIGN_COMMAND }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: images-${{ matrix.architecture }}
+          path: resources/releases
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version-file: .node-version
+      - name: Pinned build tools
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+          npm install --global pnpm@12.18.0
+          pnpm install --frozen-lockfile
+      - name: Validate runtime deployment input
+        run: node scripts/runtime-config.mjs
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: 3.13.12
+      - name: Build the matching bundled helper
+        run: |
+          python -m pip install uv==0.11.7
+          pnpm runtime:prepare
+      - name: Build and real runtime acceptance
+        run: |
+          pnpm check
+          pnpm resources:verify
+          pnpm test:podman
+          pnpm test:native
+      - name: Signed installer and updater artifacts
+        run: |
+          pnpm build:installer
+          pnpm release:native collect
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: installers-${{ matrix.target }}
+          path: dist/native/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: native-evidence-${{ matrix.target }}
+          path: test-results/native/
+  channels:
+    needs: native
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version-file: .node-version
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: installers-*
+          merge-multiple: true
+          path: release-native
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: images-*
+          path: release-images
+      - name: Verify signatures and create native metadata
+        run: node scripts/native-release.mjs metadata release-native
+      - name: Verify image availability and sign coherent metadata
+        env:
+          DSH_CONTAINER_SIGNING_KEY: ${{ secrets.DSH_CONTAINER_SIGNING_KEY }}
+        run: node scripts/channel-release.mjs
+      - name: Publish signed native assets after all platform builds pass
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/publish-native.mjs
+      - name: Stage update channels after verifying published native assets
+        run: node scripts/publish-native.mjs verify
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: dist/channels
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        id: pages

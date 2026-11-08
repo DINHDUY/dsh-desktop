@@ -1,0 +1,47 @@
+{
+  "name": "deepseek-sandbox-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.18.0",
+  "engines": {
+    "node": ">=26.13.0 <27"
+  },
+  "scripts": {
+    "dev": "tauri dev",
+    "dev:ui": "vite --host 127.0.0.1 --port 1420 --strictPort",
+    "format": "biome format --write . && cargo fmt --all",
+    "format:check": "biome format . && cargo fmt --all -- --check",
+    "lint": "biome lint . --error-on-warnings && cargo clippy --locked --workspace --all-targets --features native-smoke -- -D warnings",
+    "typecheck": "tsc --noEmit && cargo check --locked --workspace",
+    "test": "vitest run && cargo test --locked",
+    "test:podman": "cargo test --locked --test podman -- --ignored --nocapture",
+    "test:ui": "playwright test",
+    "build:ui": "vite build",
+    "build:native": "cargo build --locked -p sandbox-desktop",
+    "build": "pnpm build:ui && pnpm build:native",
+    "check": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && pnpm build",
+    "resources:prepare": "node --env-file-if-exists=.env scripts/resources.mjs prepare",
+    "resources:verify": "node --env-file-if-exists=.env scripts/resources.mjs verify",
+    "release:configure": "node --env-file-if-exists=.env scripts/release.mjs configure",
+    "release:metadata": "node --env-file-if-exists=.env scripts/release.mjs metadata",
+    "build:installer": "pnpm resources:verify && pnpm release:configure && tauri build --config src-tauri/tauri.release.conf.json",
+    "docs:check": "node scripts/docs.mjs",
+    "test:native": "node scripts/native-smoke.mjs",
+    "runtime:prepare": "node --env-file-if-exists=.env scripts/runtime.mjs prepare",
+    "release:native": "node --env-file-if-exists=.env scripts/native-release.mjs",
+    "runtime:configure": "node --env-file-if-exists=.env scripts/runtime-config.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.12.4"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.12.4",
+    "@biomejs/biome": "2.6.6",
+    "@playwright/test": "1.65.0",
+    "typescript": "7.0.2",
+    "vite": "8.3.6",
+    "vitest": "5.1.0",
+    "yaml": "2.9.1"
+  }
+}

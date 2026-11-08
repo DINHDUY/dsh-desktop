@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "setup",
+  "description": "Native lifecycle commands belong only to the bundled setup WebView.",
+  "windows": ["setup"],
+  "permissions": [
+    "core:default",
+    "allow-status",
+    "allow-start",
+    "allow-stop",
+    "allow-restart",
+    "allow-cancel",
+    "allow-check-updates",
+    "allow-set-background",
+    "allow-native-update"
+  ]
+}
