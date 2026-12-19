@@ -1,0 +1,11 @@
+{
+  "version": "1.0.0",
+  "notes": "Desktop update",
+  "pub_date": "2026-12-19T01:17:17.059Z",
+  "platforms": {
+    "darwin-aarch64": {
+      "url": "https://github.com/DINHDUY/dsh-desktop/releases/download/v1-0-0/DSH-Desktop-1.0.0-darwin-aarch64.app.tar.gz",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRWTdBUzB4bW9FdXB1SisydEU4dVlMVU1vNk93cFpIemtpWk81bFRNS3NveEVlOFg4U0tFRng1S3puZndBTmdnQlRBYnM5Qm92MzVkRmVOQy9TTm1rYmlJWlBFSDBXTXdzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NjQyOTI4CWZpbGU6RFNIIERlc2t0b3AuYXBwLnRhci5negl2ZXJzaW9uOjEuMC4wCjZrQkRqazNuYXR1VkZCRno3U2JCZUxhejRVWml5Nmo3aW9tOWhXcjl0UXAxWjhjd2gzWU5Oa0VnQ1JFWUw4NkRQOGNMdG9vaFZJTXJ0MVdhZUJQVkJRPT0K"
+    }
+  }
+}
