@@ -23,6 +23,16 @@ pub struct Settings {
     pub cache_budget: u64,
     pub background: bool,
     pub subnet: Option<u8>,
+    /// Desired egress exceptions. Missing in version 1.0.0 settings, which
+    /// therefore migrate to the secure default: no additional blocks, no
+    /// allowed hosts.
+    #[serde(default)]
+    pub network_policy: crate::compose::NetworkPolicy,
+    /// The policy last verified as actually applied by isolation checks.
+    /// Missing means unknown until the next verified launch; persisted state
+    /// alone is never evidence of isolation.
+    #[serde(default)]
+    pub applied_network: Option<crate::compose::NetworkPolicy>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -37,6 +47,8 @@ impl Default for Settings {
             cache_budget: 12 * 1024 * 1024 * 1024,
             background: false,
             subnet: None,
+            network_policy: crate::compose::NetworkPolicy::default(),
+            applied_network: None,
         }
     }
 }

@@ -65,7 +65,14 @@ fn archive_corruption_and_traversal_are_rejected() {
 #[test]
 fn desktop_compose_preserves_restrictions_and_owns_resources() {
     let r = release();
-    let generated = compose::prepare(&r, "test-owner", 34567, 219).unwrap();
+    let generated = compose::prepare(
+        &r,
+        "test-owner",
+        34567,
+        219,
+        &compose::NetworkPolicy::default(),
+    )
+    .unwrap();
     let actual: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated).unwrap();
     let original: serde_yaml_ng::Value = serde_yaml_ng::from_str(&r.compose).unwrap();
     let service = &actual["services"]["harness"];
@@ -95,53 +102,88 @@ fn desktop_compose_preserves_restrictions_and_owns_resources() {
         actual["volumes"]["deepseek-harness-dev-data"]["name"].as_str(),
         Some("dsh-desktop-test-owner-data")
     );
-    // The rendered network keeps every source blackhole restriction and appends
-    // each documented single-host exception through the selected subnet gateway.
+    // With no user policy the rendered network keeps every source blackhole
+    // restriction and appends nothing: there are no implicit exceptions.
     let rendered_routes = actual["networks"]["default"]["x-podman.routes"]
         .as_sequence()
         .unwrap();
     let source_routes = original["networks"]["default"]["x-podman.routes"]
         .as_sequence()
         .unwrap();
-    assert_eq!(
-        &rendered_routes[..source_routes.len()],
-        source_routes.as_slice()
-    );
-    assert_eq!(
-        rendered_routes.len(),
-        source_routes.len() + compose::EXCEPTIONS.len()
-    );
-    let expected: Vec<String> = compose::EXCEPTIONS
-        .iter()
-        .map(|route| format!("{route},10.89.219.1"))
-        .collect();
-    let appended: Vec<Option<&str>> = rendered_routes[source_routes.len()..]
+    assert_eq!(rendered_routes, source_routes);
+
+    // An explicit user policy appends extra blackholes and single /32 gateway
+    // exceptions in addition to the protected baseline.
+    let policy = compose::NetworkPolicy {
+        additional_blocks: vec!["172.20.0.0/16".into()],
+        allowed_hosts: vec![compose::AllowedHost {
+            address: "192.168.1.64/32".into(),
+            label: Some("Printers".into()),
+        }],
+    };
+    let generated = compose::prepare(&r, "test-owner", 34567, 219, &policy).unwrap();
+    let actual: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated).unwrap();
+    let rendered: Vec<Option<&str>> = actual["networks"]["default"]["x-podman.routes"]
+        .as_sequence()
+        .unwrap()
         .iter()
         .map(|r| r.as_str())
         .collect();
+    let expected = compose::expected_routes(&policy, 219);
     assert_eq!(
-        appended,
+        rendered,
         expected
             .iter()
             .map(|r| Some(r.as_str()))
             .collect::<Vec<_>>()
     );
+    assert!(rendered.ends_with(&[
+        Some("172.20.0.0/16,blackhole"),
+        Some("192.168.1.64/32,10.89.219.1")
+    ]));
     let mut unsafe_release = r.clone();
     unsafe_release.compose = unsafe_release
         .compose
         .replace("read_only: true", "read_only: false");
-    assert!(compose::prepare(&unsafe_release, "test-owner", 34567, 219).is_err());
+    assert!(
+        compose::prepare(
+            &unsafe_release,
+            "test-owner",
+            34567,
+            219,
+            &compose::NetworkPolicy::default()
+        )
+        .is_err()
+    );
     unsafe_release = r.clone();
     unsafe_release.compose = unsafe_release
         .compose
         .replace("cap_drop:", "privileged: true\n    cap_drop:");
-    assert!(compose::prepare(&unsafe_release, "test-owner", 34567, 219).is_err());
+    assert!(
+        compose::prepare(
+            &unsafe_release,
+            "test-owner",
+            34567,
+            219,
+            &compose::NetworkPolicy::default()
+        )
+        .is_err()
+    );
     unsafe_release = r.clone();
     unsafe_release.compose = unsafe_release.compose.replace(
         "deepseek-harness-dev-data:/home/dshuser/data",
         "/run/podman/podman.sock:/run/podman/podman.sock",
     );
-    assert!(compose::prepare(&unsafe_release, "test-owner", 34567, 219).is_err());
+    assert!(
+        compose::prepare(
+            &unsafe_release,
+            "test-owner",
+            34567,
+            219,
+            &compose::NetworkPolicy::default()
+        )
+        .is_err()
+    );
 }
 #[test]
 fn tokens_use_the_latest_start_and_never_trust_log_addresses() {
@@ -219,6 +261,46 @@ fn signed_channels_reject_forgery_downgrades_and_mixed_releases() {
     assert!(updates::verify(&bytes, &public, "linux/arm64", "0.1.0", 1).is_err());
 }
 #[test]
+fn settings_files_without_network_policy_migrate_to_secure_defaults() {
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join("data");
+    let cache = directory.path().join("cache");
+    std::fs::create_dir_all(&data).unwrap();
+    // A 1.0.0-era settings file has no network-policy fields at all.
+    std::fs::write(
+        data.join("settings.json"),
+        r#"{"owner":"test-owner","active":null,"previous":null,"ready":null,"highest_sequence":2,"failed_sequence":null,"update_hours":6,"cache_budget":12884901888,"background":false,"subnet":null}"#,
+    )
+    .unwrap();
+    let store = Store::open(data.clone(), cache).unwrap();
+    let settings = store.settings().unwrap();
+    assert_eq!(settings.network_policy, compose::NetworkPolicy::default());
+    // A persisted-but-unverified policy is never evidence of isolation.
+    assert_eq!(settings.applied_network, None);
+    assert_eq!(settings.owner, "test-owner");
+    drop(store);
+    // Re-saving writes the migrated fields, and unknown fields stay rejected.
+    let store = Store::open(
+        directory.path().join("data"),
+        directory.path().join("cache"),
+    )
+    .unwrap();
+    store.save(&store.settings().unwrap()).unwrap();
+    let raw: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(directory.path().join("data/settings.json")).unwrap(),
+    )
+    .expect("settings stay JSON");
+    assert_eq!(
+        raw["network_policy"]["additional_blocks"],
+        serde_json::json!([])
+    );
+    let tampered = serde_json::json!({
+        "owner": "test-owner",
+        "network_policy": { "additionalBlocks": [], "exceptions": [] },
+    });
+    assert!(serde_json::from_value::<Settings>(tampered).is_err());
+}
+#[test]
 fn store_locks_instances_and_keeps_persistent_data_outside_cache_cleanup() {
     let directory = tempfile::tempdir().unwrap();
     let data = directory.path().join("data");
@@ -252,32 +334,209 @@ fn inspected_routes_must_exactly_match_the_rendered_egress_policy() {
     use serde_json::json;
     // Podman reports blackhole routes by type and gateway routes with route_type
     // "unicast" plus the next hop.
-    let mut routes: Vec<serde_json::Value> = compose::BLOCKED
+    let routes: Vec<serde_json::Value> = compose::BLOCKED
         .iter()
         .map(|route| {
             let (destination, kind) = route.split_once(',').unwrap();
             json!({ "destination": destination, "route_type": kind })
         })
         .collect();
-    for exception in compose::EXCEPTIONS {
+    let policy = compose::NetworkPolicy::default();
+    let compliant = json!(routes);
+    assert!(routes_match_policy(&compliant, &policy, 219));
+    // A policy entry missing from the live network keeps stale routes.
+    {
+        let policy = compose::NetworkPolicy {
+            additional_blocks: vec!["172.20.0.0/16".into()],
+            allowed_hosts: vec![],
+        };
+        let mut routes = routes.clone();
         routes.push(json!({
-            "destination": exception,
+            "destination": "172.20.0.0/16",
+            "route_type": "blackhole",
+        }));
+        assert!(routes_match_policy(&json!(routes), &policy, 219));
+        // Remove one route: the network no longer implements the policy.
+        routes.pop();
+        assert!(!routes_match_policy(&json!(routes), &policy, 219));
+        // An allowed host must point at the selected subnet's gateway.
+        let policy = compose::NetworkPolicy {
+            allowed_hosts: vec![compose::AllowedHost {
+                address: "192.168.1.64/32".into(),
+                label: None,
+            }],
+            ..compose::NetworkPolicy::default()
+        };
+        routes.push(json!({
+            "destination": "192.168.1.64/32",
+            "gateway": "10.89.210.1",
+            "route_type": "unicast",
+        }));
+        assert!(routes_match_policy(&json!(routes), &policy, 210));
+        routes.pop();
+        routes.push(json!({
+            "destination": "192.168.1.64/32",
             "gateway": "10.89.219.1",
             "route_type": "unicast",
         }));
-    }
-    let compliant = json!(routes);
-    assert!(routes_match_policy(&compliant, 219));
-    // A network created before the last exception route existed keeps stale routes.
-    let stale = json!(routes[..routes.len() - 1]);
-    assert!(!routes_match_policy(&stale, 219));
-    // The exception must point at the selected subnet's gateway.
-    assert!(!routes_match_policy(&compliant, 210));
+        assert!(!routes_match_policy(&json!(routes), &policy, 210));
+        policy
+    };
     let mut extra = routes.clone();
     extra.push(json!({ "destination": "10.1.0.0/16", "route_type": "blackhole" }));
-    assert!(!routes_match_policy(&json!(extra), 219));
-    assert!(!routes_match_policy(&json!([]), 219));
-    assert!(!routes_match_policy(&json!("routes"), 219));
+    assert!(!routes_match_policy(
+        &json!(extra),
+        &compose::NetworkPolicy::default(),
+        219
+    ));
+    assert!(!routes_match_policy(&json!([]), &policy, 219));
+    assert!(!routes_match_policy(&json!("routes"), &policy, 219));
+}
+#[test]
+fn policy_validation_canonicalizes_bounds_and_rejects_bad_entries() {
+    let ok = compose::validate_policy(
+        &compose::NetworkPolicy {
+            additional_blocks: vec!["172.31.7.0/24".into(), "172.31.7.0/24".into()],
+            allowed_hosts: vec![
+                compose::AllowedHost {
+                    address: "192.168.42.7".into(),
+                    label: Some(" Office printer ".into()),
+                },
+                compose::AllowedHost {
+                    address: "192.168.42.7/32".into(),
+                    label: None,
+                },
+            ],
+        },
+        Some(219),
+    )
+    .unwrap();
+    // Canonical CIDRs, deduplicated; bare IPv4 becomes /32; labels trimmed.
+    assert_eq!(ok.additional_blocks, vec!["172.31.7.0/24".to_owned()]);
+    assert_eq!(ok.allowed_hosts.len(), 1);
+    assert_eq!(ok.allowed_hosts[0].address, "192.168.42.7/32");
+    assert_eq!(ok.allowed_hosts[0].label.as_deref(), Some("Office printer"));
+
+    // Non-canonical CIDRs, host bits, bad prefixes and junk are rejected.
+    for block in [
+        "172.31.7.5/24",
+        "172.31.7.0/33",
+        "10.89.219.0/24",
+        "10.89.0.0/16",
+        "10.0.0.0/8",
+        "0.0.0.0/0",
+        "example.com",
+        "192.168.1.0",
+    ] {
+        let bad = compose::NetworkPolicy {
+            additional_blocks: vec![block.into()],
+            ..compose::NetworkPolicy::default()
+        };
+        assert!(
+            compose::validate_policy(&bad, Some(219)).is_err(),
+            "{block}"
+        );
+    }
+    // Only /32 host routes, only IPv4; hostnames are never addresses.
+    for host in [
+        "printer.local",
+        "[2001:db8::1]",
+        "192.168.42.7/24",
+        "127.0.0.1",
+        "0.0.0.0",
+        "224.0.0.1",
+        "255.255.255.255",
+        "169.254.10.1",
+        "100.70.1.1",
+        "100.127.0.1",
+        "10.89.219.5",
+    ] {
+        let bad = compose::NetworkPolicy {
+            allowed_hosts: vec![compose::AllowedHost {
+                address: host.into(),
+                label: None,
+            }],
+            ..compose::NetworkPolicy::default()
+        };
+        assert!(compose::validate_policy(&bad, Some(219)).is_err(), "{host}");
+    }
+    // With no subnet selected, the whole app range stays off the allowlist.
+    assert!(
+        compose::validate_policy(
+            &compose::NetworkPolicy {
+                allowed_hosts: vec![compose::AllowedHost {
+                    address: "10.89.220.5/32".into(),
+                    label: None,
+                }],
+                ..compose::NetworkPolicy::default()
+            },
+            None
+        )
+        .is_err()
+    );
+
+    // Bounds stay small so a settings file cannot inflate the rendered compose.
+    let many_blocks: Vec<String> = (0..(compose::ADDITIONAL_BLOCK_LIMIT + 1))
+        .map(|i| format!("172.31.{i}.0/24"))
+        .collect();
+    assert!(
+        compose::validate_policy(
+            &compose::NetworkPolicy {
+                additional_blocks: many_blocks,
+                ..compose::NetworkPolicy::default()
+            },
+            Some(219)
+        )
+        .is_err()
+    );
+    let many_hosts: Vec<compose::AllowedHost> = (0..(compose::ALLOWED_HOST_LIMIT + 1))
+        .map(|i| compose::AllowedHost {
+            address: format!("192.168.{i}.1/32"),
+            label: None,
+        })
+        .collect();
+    assert!(
+        compose::validate_policy(
+            &compose::NetworkPolicy {
+                allowed_hosts: many_hosts,
+                ..compose::NetworkPolicy::default()
+            },
+            Some(219)
+        )
+        .is_err()
+    );
+    let long_label = "x".repeat(compose::LABEL_LIMIT + 1);
+    let bad = compose::NetworkPolicy {
+        allowed_hosts: vec![compose::AllowedHost {
+            address: "192.168.1.9/32".into(),
+            label: Some(long_label),
+        }],
+        ..compose::NetworkPolicy::default()
+    };
+    assert!(compose::validate_policy(&bad, Some(219)).is_err());
+
+    // Unknown settings fields never slip through.
+    let raw: serde_json::Value = serde_json::from_str(
+        r#"{"additional_blocks": [], "allowed_hosts": [], "exceptions": ["10.0.0.1/32"]}"#,
+    )
+    .unwrap();
+    assert!(serde_json::from_value::<compose::NetworkPolicy>(raw).is_err());
+}
+#[test]
+fn default_policy_renders_only_the_protected_baseline() {
+    // Regression guard for the removed hard-coded LAN/tailnet exceptions: the
+    // default policy must render exactly the compiled baseline, nothing else.
+    let rendered = compose::expected_routes(&compose::NetworkPolicy::default(), 219);
+    assert_eq!(
+        rendered,
+        compose::BLOCKED
+            .iter()
+            .map(|route| (*route).to_owned())
+            .collect::<Vec<String>>()
+    );
+    for route in &rendered {
+        assert!(route.ends_with(",blackhole"), "{route}");
+    }
 }
 #[test]
 fn subnets_reject_broad_and_narrow_overlaps() {

@@ -13,6 +13,8 @@ fn main() {
             "cancel",
             "check_updates",
             "set_background",
+            "get_network_policy",
+            "set_network_policy",
             "native_update",
         ]),
     ))

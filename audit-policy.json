@@ -1,0 +1,61 @@
+{
+  "_comment": "Reviewed cargo-audit warning exceptions. A policy entry only covers unmaintained/unsound warnings with no compatible fixed release on an affected platform; known vulnerabilities can never be excepted here. Every entry needs an owning dependency path, affected platform, dated rationale and a follow-up condition; stale entries fail the audit until removed. Reviewed 2026-12-19 against cargo-audit 0.23.0 and Cargo.lock at that commit.",
+  "warnings": [
+    {
+      "id": "RUSTSEC-2024-0429",
+      "crate": "glib",
+      "path": "tauri (Linux) -> wry/webkit2gtk -> gtk -> glib 0.18.5",
+      "platform": "linux/*",
+      "rationale": "Unsoundness affects only Linux builds through Tauri's GTK backend. The dependency is constrained below 0.20 by the gtk-rs stack Tauri 2.x pins; no compatible stable update removes it, and macOS/Windows builds do not compile it.",
+      "follow_up": "Revisit when a stable Tauri 2.x line upgrades its Linux GTK stack to glib >= 0.20, then drop the entry."
+    },
+    {
+      "id": "RUSTSEC-2024-0370",
+      "crate": "proc-macro-error",
+      "path": "tauri (Linux) -> gtk3-macros/glib-macros -> proc-macro-error 1.0.4",
+      "platform": "linux/*",
+      "rationale": "Build-time-only macro dependency of the GTK stack for Linux; unmaintained but not a runtime liability, and no compatible release replaces it under the Tauri 2.x pin.",
+      "follow_up": "Same GTK-stack condition as RUSTSEC-2024-0429."
+    },
+    {
+      "id": "RUSTSEC-2026-0370",
+      "crate": "zvariant",
+      "path": "tauri (Linux) -> atspi -> zbus -> zvariant 5.15.1",
+      "platform": "linux/*",
+      "rationale": "Unmaintained advisory for the zbus D-Bus stack used only by Tauri's Linux system-tray/accessibility integration; no fixed release exists.",
+      "follow_up": "Drop when the Tauri Linux stack no longer depends on unmaintained zbus crates."
+    },
+    {
+      "id": "RUSTSEC-2026-0371",
+      "crate": "zbus_names",
+      "path": "tauri (Linux) -> atspi -> zbus -> zbus_names 4.3.5",
+      "platform": "linux/*",
+      "rationale": "Same unmaintained zbus stack as RUSTSEC-2026-0370; Linux-only, no fixed release.",
+      "follow_up": "Same condition as RUSTSEC-2026-0370."
+    },
+    {
+      "id": "RUSTSEC-2026-0372",
+      "crate": "zvariant_derive",
+      "path": "tauri (Linux) -> atspi -> zbus -> zvariant -> zvariant_derive 5.15.1",
+      "platform": "linux/*",
+      "rationale": "Same unmaintained zbus stack as RUSTSEC-2026-0370; Linux-only, no fixed release.",
+      "follow_up": "Same condition as RUSTSEC-2026-0370."
+    },
+    {
+      "id": "RUSTSEC-2026-0543",
+      "crate": "chrono",
+      "path": "src-tauri -> tauri -> serde_with -> chrono 0.4.45",
+      "platform": "all (build-time serialization helper)",
+      "rationale": "chrono is unmaintained upstream; serde_with pins the 0.4 line and Tauri does not expose a feature to drop it. The vulnerability surface here is configuration serialization, not untrusted-date parsing.",
+      "follow_up": "Drop when serde_with moves to a maintained date crate or Tauri removes the dependency."
+    },
+    {
+      "id": "RUSTSEC-2024-0449",
+      "crate": "unsafe-libyaml",
+      "path": "crates/controller -> serde_yaml_ng 0.10.0 -> unsafe-libyaml 0.2.11",
+      "platform": "all",
+      "rationale": "unsafe-libyaml is unmaintained. The parsed YAML is the app's own packaged compose document that is schema-verified before rendering; untrusted input never reaches this parser. serde_yaml_ng is the maintained fork the ecosystem still converges on and 0.10.0 is its newest release.",
+      "follow_up": "Re-examine when a maintained serde-yaml replacement with a compatible API reaches a stable release."
+    }
+  ]
+}

@@ -71,7 +71,7 @@ pub fn report(candidate: &tauri::Url, allowed: bool) {
 pub const SCRIPT: &str = r#"
 window.addEventListener('load', async () => {
   const bridge = typeof window.__TAURI_INTERNALS__?.invoke === 'function';
-  const commands = ['status','start','stop','restart','cancel','check_updates','set_background','native_update'];
+  const commands = ['status','start','stop','restart','cancel','check_updates','set_background','native_update','set_network_policy','get_network_policy'];
   const results = [];
   for (const command of commands) {
     try { await window.__TAURI_INTERNALS__.invoke(command, {enabled:false}); results.push({command,denied:false}); }

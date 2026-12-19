@@ -12,6 +12,8 @@ DeepSeek Harness is an agent: a language model chooses which commands to run, an
 
 DSH Desktop keeps the Harness experience — the same authenticated web interface — but executes it inside a disposable, hardened container so a mistake stays inside the box. Podman is the runtime that makes this practical without a privileged daemon: containers run rootless from end to end (non-root `dshuser` in the image, a dedicated rootless machine for the app), the application owns and labels every machine, network and volume it creates, and startup refuses weakened isolation (for example enabled IPv6 or missing blackhole routes). The container's WebView deliberately has no Podman socket, no native commands and no shell access, enforced by an automated smoke test.
 
+Private networking follows the same hardened-by-default rule. The sandbox network blackholes protected private and carrier-grade ranges in its rendered routing, and startup verifies those effective routes before it opens the interface. The **Network isolation** setup section lets you add further blocked CIDRs or explicitly allow single private hosts (`/32`); the protected baseline can never be removed, and exceptions apply only at an explicit restart. One consequence to weigh: every process and agent command inside the sandbox can contact an allowed host, so routers, storage administration and credential services should stay off the allowlist.
+
 A native install also leaves lifecycle and cleanup as manual hygiene: no single owner for images, volumes or background processes. Here the desktop owns its resources explicitly — labelled for removal, sessions preserved in a named volume, and uninstall never touching anything belonging to another installation or workload.
 
 ## Build and checks

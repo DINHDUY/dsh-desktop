@@ -182,20 +182,36 @@ try {
     join(root, "second-instance.json"),
     join(evidence, "second-instance.json"),
   );
+  // Mirror of the denial list in src-tauri/src/smoke.rs.
+  const deniedCommands = [
+    "status",
+    "start",
+    "stop",
+    "restart",
+    "cancel",
+    "check_updates",
+    "set_background",
+    "native_update",
+    "set_network_policy",
+    "get_network_policy",
+  ];
   if (
     !background ||
     !navigation ||
     !second ||
     !result.bridge ||
     !result.rendered ||
-    result.results.length !== 8 ||
-    result.results.some((r) => !r.denied)
+    result.results.length !== deniedCommands.length ||
+    result.results.some((r) => !r.denied) ||
+    !deniedCommands.every((command) =>
+      result.results.some((r) => r.command === command),
+    )
   )
     throw new Error(
       "Actual Tauri remote WebView permission or rendering acceptance failed",
     );
   console.log(
-    "Real Tauri WebView rendered the harness, denied eight native commands and external navigation, focused the first instance, preserved the background session and stopped owned containers on normal close",
+    `Real Tauri WebView rendered the harness, denied ${deniedCommands.length} native commands and external navigation, focused the first instance, preserved the background session and stopped owned containers on normal close`,
   );
   console.log(`Native evidence: ${evidence}`);
 } finally {

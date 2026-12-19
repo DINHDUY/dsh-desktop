@@ -27,6 +27,7 @@
     "release:metadata": "node --env-file-if-exists=.env --env-file-if-exists=.credentials scripts/release.mjs metadata",
     "build:installer": "pnpm resources:verify && pnpm release:configure && node --env-file-if-exists=.env --env-file-if-exists=.credentials node_modules/@tauri-apps/cli/tauri.js build --config src-tauri/tauri.release.conf.json",
     "docs:check": "node scripts/docs.mjs",
+    "audit": "node scripts/audit.mjs",
     "test:native": "node scripts/native-smoke.mjs",
     "runtime:prepare": "node --env-file-if-exists=.env --env-file-if-exists=.credentials scripts/runtime.mjs prepare",
     "release:native": "node --env-file-if-exists=.env --env-file-if-exists=.credentials scripts/native-release.mjs",
@@ -40,7 +41,7 @@
     "@biomejs/biome": "2.6.6",
     "@playwright/test": "1.65.0",
     "typescript": "7.0.2",
-    "vite": "8.3.6",
+    "vite": "^8.4.4",
     "vitest": "5.1.0",
     "yaml": "2.9.1"
   }

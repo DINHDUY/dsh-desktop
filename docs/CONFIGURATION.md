@@ -48,6 +48,17 @@ make test-native
 
 On Windows, set the corresponding process environment variables in your shell or runner. GitHub workflows explicitly supply their configured variables and secrets. See [README](../README.md) for prerequisites and [Makefile](../Makefile) for command shortcuts.
 
+## Network isolation
+
+The sandbox network is configurable from the setup window's **Network isolation** section; there is no environment-variable override. The protected blocked baseline (private, link-local and carrier-grade ranges) is compiled into the controller, is verified as an effective route set after every start, and cannot be removed. On top of the baseline you can:
+
+- add up to 16 additional blackhole CIDRs (canonical IPv4, network address only);
+- allow up to 32 individual private hosts as `/32` gateway-routed exceptions, each with an optional display label.
+
+Hostnames, non-`/32` prefixes, ranges covering the app's own subnet and special-purpose addresses (loopback, multicast, broadcast, CGNAT, the app subnet) are rejected. Allowed hosts are reachable by every process and agent command running inside the sandbox; keep routers, storage administration and credential services off the list. Saving a policy never touches a running network: the desktop shows a restart-required notice and the change applies only at the next start or explicit restart. The desired and last-verified-applied policies are persisted in `settings.json` (`network_policy`, `applied_network`); a missing value means unknown until the next verified launch.
+
+Dependency advisories are gated by `pnpm audit` (`scripts/audit.mjs` plus `audit-policy.json`); any known vulnerability fails the gate, and each policy entry names a maintained transitive dependency with rationale and follow-up. The same entrypoint runs in CI.
+
 ## Release destinations and image identity
 
 ```dotenv

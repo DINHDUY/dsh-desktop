@@ -2,10 +2,15 @@ use crate::{
     error::{Error, Result},
     manifest::Release,
 };
+use serde::{Deserialize, Serialize};
 use serde_yaml_ng::{Mapping, Value};
 use std::collections::BTreeSet;
 
 pub const OWNER_LABEL: &str = "io.deepseek.desktop.owner";
+/// Protected egress baseline compiled into the application. It is never stored
+/// in settings and cannot be removed through the settings UI, so a security
+/// update can strengthen it without migrating anything. Entries are rendered
+/// verbatim as "<cidr>,blackhole".
 pub const BLOCKED: &[&str] = &[
     "192.168.1.0/24,blackhole",
     "192.168.127.0/24,blackhole",
@@ -15,15 +20,163 @@ pub const BLOCKED: &[&str] = &[
     "192.168.0.0/16,blackhole",
     "100.64.0.0/10,blackhole",
 ];
-/// Hosts explicitly allowed to leave the egress restrictions (the source
-/// compose documents this "<ip>/32,<stack gateway>" escape hatch). The
-/// rendered routes use the selected desktop subnet gateway.
-pub const LAN_EXCEPTION: &str = "192.0.2.119/32";
-/// Tailscale node `host.example.invalid` (resolved 2026-12-18). Its CGNAT
-/// address falls inside the blackholed 100.64.0.0/10 range.
-pub const TAILNET_EXCEPTION: &str = "192.0.2.86/32";
-/// Every single-host exception appended to the blocked ranges.
-pub const EXCEPTIONS: &[&str] = &[LAN_EXCEPTION, TAILNET_EXCEPTION];
+/// Bounds for the user-configurable parts of the policy. Everything is bounded
+/// so a settings file cannot inflate the rendered compose or the UI.
+pub const ADDITIONAL_BLOCK_LIMIT: usize = 16;
+pub const ALLOWED_HOST_LIMIT: usize = 32;
+pub const LABEL_LIMIT: usize = 64;
+
+fn invalid(what: &str) -> Error {
+    Error::invalid(format!(
+        "The network policy entry {what} is invalid. Network exceptions must be canonical IPv4 values inside blocked private or CGNAT space."
+    ))
+}
+/// One explicitly allowed private destination. Hostnames are display labels
+/// only; the address is a canonical IPv4 /32 host route.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowedHost {
+    pub address: String,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+/// Desired egress exceptions owned by the desktop settings. The protected
+/// baseline lives in BLOCKED and is never part of a settings file.
+#[derive(Clone, PartialEq, Eq, Default, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct NetworkPolicy {
+    pub additional_blocks: Vec<String>,
+    pub allowed_hosts: Vec<AllowedHost>,
+}
+impl NetworkPolicy {
+    /// The protected baseline for display: rendered baseline entries verbatim.
+    pub fn protected_baseline() -> Vec<String> {
+        BLOCKED.iter().map(|route| (*route).to_owned()).collect()
+    }
+}
+/// Canonicalize and bound a user policy. All authoritative validation happens
+/// here in Rust; the WebView only pre-checks for convenience. `subnet` is the
+/// selected app subnet octet, when one has been chosen; entries that would
+/// blackhole or except the app subnet itself are always rejected.
+pub fn validate_policy(policy: &NetworkPolicy, subnet: Option<u8>) -> Result<NetworkPolicy> {
+    if policy.additional_blocks.len() > ADDITIONAL_BLOCK_LIMIT
+        || policy.allowed_hosts.len() > ALLOWED_HOST_LIMIT
+    {
+        return Err(invalid("list size"));
+    }
+    let mut blocks: Vec<String> = Vec::new();
+    for block in &policy.additional_blocks {
+        let (network, bits) =
+            parse_cidr(block).ok_or_else(|| invalid(&format!("blocked range {block:?}")))?;
+        let canonical = format!("{}/{}", std::net::Ipv4Addr::from(network), bits);
+        if let Some(octet) = subnet
+            && overlaps_app_subnet(network, bits, octet)
+        {
+            return Err(invalid("a range covering the desktop subnet"));
+        }
+        if !blocks.contains(&canonical) {
+            blocks.push(canonical);
+        }
+    }
+    let mut hosts: Vec<AllowedHost> = Vec::new();
+    for host in &policy.allowed_hosts {
+        let address = host.address.trim();
+        let address = if address.contains('/') {
+            // Only /32 host routes are supported.
+            let (ip, prefix) = address
+                .split_once('/')
+                .ok_or_else(|| invalid(&format!("allowed host {:?}", host.address)))?;
+            if prefix != "32" {
+                return Err(invalid("an allowed host prefix other than /32"));
+            }
+            ip
+        } else {
+            address
+        };
+        let parsed: std::net::Ipv4Addr = address
+            .parse()
+            .map_err(|_| invalid(&format!("allowed host {:?}", host.address)))?;
+        // Reject classes that are never legitimate private exceptions.
+        if parsed.is_loopback()
+            || parsed.is_unspecified()
+            || parsed.is_multicast()
+            || parsed.is_broadcast()
+            || parsed.is_link_local()
+            || parsed.octets()[0] == 100 && parsed.octets()[1] >= 64 && parsed.octets()[1] <= 127
+            || parsed.octets()[0] == 10
+                && parsed.octets()[1] == 89
+                && subnet.is_some_and(|octet| parsed.octets()[2] == octet)
+        {
+            return Err(invalid(&format!("allowed host {address}")));
+        }
+        if subnet.is_none() && parsed.octets()[0] == 10 && parsed.octets()[1] == 89 {
+            return Err(invalid(&format!("allowed host {address}")));
+        }
+        let canonical = format!("{parsed}/32");
+        if hosts.iter().any(|h| h.address == canonical) {
+            continue;
+        }
+        let label = match host.label.as_deref().map(str::trim) {
+            Some("") | None => None,
+            Some(label) => {
+                if label.chars().count() > LABEL_LIMIT || label.chars().any(|c| c.is_control()) {
+                    return Err(invalid("an allowed host label"));
+                }
+                Some(label.to_owned())
+            }
+        };
+        hosts.push(AllowedHost {
+            address: canonical,
+            label,
+        });
+    }
+    Ok(NetworkPolicy {
+        additional_blocks: blocks,
+        allowed_hosts: hosts,
+    })
+}
+/// Canonicalize an IPv4 CIDR to (network address, prefix). Non-canonical
+/// entries with host bits set, unknown prefixes or bad addresses are rejected.
+fn parse_cidr(text: &str) -> Option<(u32, u32)> {
+    let (ip, prefix) = text.split_once('/')?;
+    let address: std::net::Ipv4Addr = ip.parse().ok()?;
+    let bits: u32 = prefix.parse().ok()?;
+    if bits > 32 {
+        return None;
+    }
+    let mask = if bits == 0 {
+        0
+    } else {
+        u32::MAX << (32 - bits)
+    };
+    let host = u32::from(address);
+    if host & !mask != 0 {
+        return None;
+    }
+    Some((host & mask, bits))
+}
+fn overlaps_app_subnet(network: u32, bits: u32, octet: u8) -> bool {
+    let candidate = (10u32 << 24) | (89u32 << 16) | (u32::from(octet) << 8);
+    if bits == 0 {
+        return true;
+    }
+    let mask = u32::MAX << (32 - bits);
+    (network & mask) == (candidate & mask)
+}
+/// The canonical expected Podman route set: the protected baseline blackholes,
+/// any additional user blackholes, and one gateway-routed /32 exception per
+/// allowed host. Compose rendering, stale-network reconciliation and
+/// post-start isolation verification all consume this single source.
+pub fn expected_routes(policy: &NetworkPolicy, subnet_octet: u8) -> Vec<String> {
+    let mut routes: Vec<String> = BLOCKED.iter().map(|route| (*route).to_owned()).collect();
+    for block in &policy.additional_blocks {
+        routes.push(format!("{block},blackhole"));
+    }
+    for host in &policy.allowed_hosts {
+        routes.push(format!("{},10.89.{subnet_octet}.1", host.address));
+    }
+    routes
+}
 fn bad() -> Error {
     Error::invalid(
         "The compose configuration contains unsupported isolation settings. Rebuild a compatible release.",
@@ -43,7 +196,15 @@ fn set(mapping: &mut Mapping, key: &str, val: Value) {
 }
 
 /// Narrowly specializes the source; unsupported additional privileges fail closed.
-pub fn prepare(release: &Release, owner: &str, port: u16, subnet_octet: u8) -> Result<String> {
+/// `policy` may only add explicit user exceptions to the protected baseline;
+/// it can never remove or weaken a baseline restriction.
+pub fn prepare(
+    release: &Release,
+    owner: &str,
+    port: u16,
+    subnet_octet: u8,
+    policy: &NetworkPolicy,
+) -> Result<String> {
     if !crate::manifest::identifier(owner) || port == 0 {
         return Err(bad());
     }
@@ -181,22 +342,19 @@ pub fn prepare(release: &Release, owner: &str, port: u16, subnet_octet: u8) -> R
     ))
     .map_err(|_| bad())?;
     set(network, "ipam", ipam);
-    // Append the documented single-host exceptions through the stack gateway;
-    // their more specific /32 prefixes override the blackhole routes inside the VM.
-    let routes = network
-        .get("x-podman.routes")
-        .and_then(Value::as_sequence)
-        .map(|sequence| {
-            let mut routes: Vec<Value> = sequence.clone();
-            routes.extend(
-                EXCEPTIONS
-                    .iter()
-                    .map(|route| value(&format!("{route},10.89.{subnet_octet}.1"))),
-            );
-            Value::Sequence(routes)
-        })
-        .ok_or_else(bad)?;
-    set(network, "x-podman.routes", routes);
+    // One source of truth for the expected routes: baseline blackholes, user
+    // blackholes, then the documented "<ip>/32,<stack gateway>" exceptions
+    // whose more specific /32 prefixes override the blackhole routes in the VM.
+    set(
+        network,
+        "x-podman.routes",
+        Value::Sequence(
+            expected_routes(policy, subnet_octet)
+                .iter()
+                .map(|route| value(route))
+                .collect(),
+        ),
+    );
     let volumes = map(root.get_mut("volumes").ok_or_else(bad)?)?;
     if volumes.len() != 1 {
         return Err(bad());

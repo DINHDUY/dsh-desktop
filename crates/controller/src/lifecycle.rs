@@ -35,6 +35,10 @@ pub struct Status {
     pub update: String,
     pub release: Option<String>,
     pub background: bool,
+    /// True when the desired network policy differs from the verified applied
+    /// policy while the sandbox is ready. Applying always requires an
+    /// explicit, safe restart; settings edits never restart automatically.
+    pub restart_required: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,6 +100,10 @@ impl Controller {
         })
     }
     fn transition(&mut self, phase: Phase) {
+        // A desired policy that differs from the verified applied policy only
+        // demands an explicit restart once the sandbox is ready.
+        self.status.restart_required = phase == Phase::Ready
+            && self.settings.applied_network.as_ref() != Some(&self.settings.network_policy);
         self.status.phase = phase;
         if let Some(observer) = &self.observer {
             observer(&self.status);
@@ -197,10 +205,11 @@ impl Controller {
             .map_err(Error::io)?;
         let port = listener.local_addr().map_err(Error::io)?.port();
         let subnet = self.select_subnet().await?;
-        let rendered = compose::prepare(release, &self.settings.owner, port, subnet)?;
+        let policy = compose::validate_policy(&self.settings.network_policy, Some(subnet))?;
+        let rendered = compose::prepare(release, &self.settings.owner, port, subnet, &policy)?;
         let path = self.store.data.join("compose.yml");
         atomic(&path, rendered.as_bytes())?;
-        self.reconcile_network(subnet).await?;
+        self.reconcile_network(subnet, &policy).await?;
         self.prepare_volume().await?;
         self.port = Some(port);
         self.transition(Phase::Starting);
@@ -221,10 +230,26 @@ impl Controller {
             )
             .await?;
         self.verify_isolation(release).await?;
+        // Only a verified launch records the policy as applied; a failed
+        // startup keeps the desired policy pending and the sessions intact.
+        if self.settings.applied_network.as_ref() != Some(&policy) {
+            self.settings.applied_network = Some(policy);
+            self.store.save(&self.settings)?;
+        }
         let url = self.wait_ready().await?;
         self.transition(Phase::Ready);
         self.status.release = Some(release.version.clone());
         Ok(url)
+    }
+    /// Validate and persist the desired network policy. Running networks are
+    /// never touched: changes apply only at the next start or explicit restart.
+    pub fn set_network_policy(&mut self, policy: compose::NetworkPolicy) -> Result<()> {
+        let policy = compose::validate_policy(&policy, self.settings.subnet)?;
+        self.settings.network_policy = policy;
+        self.store.save(&self.settings)?;
+        let phase = self.status.phase.clone();
+        self.transition(phase);
+        Ok(())
     }
     fn runner(&self) -> Result<&Runner> {
         self.runner
@@ -420,7 +445,11 @@ impl Controller {
     /// so a network created by an older release (or a partially provisioned retry)
     /// can carry stale egress routes forever. Recreate an idle owned network whose
     /// routes no longer match the rendered policy; an attached network fails closed.
-    async fn reconcile_network(&self, subnet_octet: u8) -> Result<()> {
+    async fn reconcile_network(
+        &self,
+        subnet_octet: u8,
+        policy: &compose::NetworkPolicy,
+    ) -> Result<()> {
         let name = format!("{}-net", self.project());
         let networks = self
             .runner()?
@@ -442,7 +471,7 @@ impl Controller {
                 "The desktop network is owned by another installation.",
             ));
         }
-        if routes_match_policy(&inspected["routes"], subnet_octet) {
+        if routes_match_policy(&inspected["routes"], policy, subnet_octet) {
             return Ok(());
         }
         if !inspected["containers"]
@@ -610,36 +639,39 @@ impl Controller {
                 "The compose provider did not install the required blackhole routes.",
             )
         })?;
-        if routes.len() != compose::BLOCKED.len() + compose::EXCEPTIONS.len() {
+        // Effective routes are re-derived from the desired policy and compared
+        // to the canonical expected set: exact count, blackholes preserved,
+        // and every allowed host routed through the selected gateway.
+        let policy = compose::validate_policy(&self.settings.network_policy, self.settings.subnet)?;
+        let subnet = self.settings.subnet.expect("selected subnet");
+        let gateway = format!("10.89.{subnet}.1");
+        let expected = compose::expected_routes(&policy, subnet);
+        if routes.len() != expected.len() {
             return Err(Error::new(
                 "isolation",
                 "The desktop network contains unexpected routes. Startup was rejected.",
             ));
         }
-        for required in compose::BLOCKED {
-            let destination = required.split(',').next().expect("route");
-            if !routes.iter().any(|r| {
-                r["destination"] == destination
-                    && (r["gateway"] == "blackhole"
-                        || r["type"] == "blackhole"
-                        || r["route_type"] == "blackhole")
-            }) {
+        for required in &expected {
+            let (destination, route) = required.split_once(',').expect("route");
+            let installed = routes.iter().any(|r| r["destination"] == destination);
+            let ok = if route == "blackhole" {
+                installed
+                    && routes.iter().any(|r| {
+                        r["destination"] == destination
+                            && (r["gateway"] == "blackhole"
+                                || r["type"] == "blackhole"
+                                || r["route_type"] == "blackhole")
+                    })
+            } else {
+                routes
+                    .iter()
+                    .any(|r| r["destination"] == destination && r["gateway"] == *gateway)
+            };
+            if !ok {
                 return Err(Error::new(
                     "isolation",
-                    "The compose provider did not preserve an egress restriction.",
-                ));
-            }
-        }
-        // Every documented single-host exception must route through the stack gateway.
-        let gateway = format!("10.89.{}.1", self.settings.subnet.expect("selected subnet"));
-        for exception in compose::EXCEPTIONS {
-            if !routes
-                .iter()
-                .any(|r| r["destination"] == *exception && r["gateway"] == gateway)
-            {
-                return Err(Error::new(
-                    "isolation",
-                    "The compose provider did not preserve the allowed host exceptions.",
+                    "The desktop network does not implement the required egress policy. Startup was rejected.",
                 ));
             }
         }
@@ -991,20 +1023,21 @@ fn route_signature(route: &serde_json::Value) -> Option<String> {
         .or_else(|| route["type"].as_str())?;
     Some(format!("{destination},{kind}"))
 }
-/// True exactly when the inspected Podman routes implement the rendered egress
-/// policy: every blocked range as a blackhole route plus each single-host
-/// exception through the selected subnet gateway, with no extra routes.
-pub fn routes_match_policy(routes: &serde_json::Value, subnet_octet: u8) -> bool {
+/// True exactly when the inspected Podman routes implement `policy` through
+/// the selected subnet gateway, with no missing, stale, wrong-gateway or
+/// unexpected routes.
+pub fn routes_match_policy(
+    routes: &serde_json::Value,
+    policy: &compose::NetworkPolicy,
+    subnet_octet: u8,
+) -> bool {
     let Some(actual) = routes.as_array() else {
         return false;
     };
-    let mut expected: std::collections::BTreeSet<String> = compose::BLOCKED
-        .iter()
-        .map(|route| (*route).to_owned())
-        .collect();
-    for exception in compose::EXCEPTIONS {
-        expected.insert(format!("{exception},10.89.{subnet_octet}.1"));
-    }
+    let expected: std::collections::BTreeSet<String> =
+        compose::expected_routes(policy, subnet_octet)
+            .into_iter()
+            .collect();
     let actual: std::collections::BTreeSet<String> =
         actual.iter().filter_map(route_signature).collect();
     actual.len() == expected.len() && actual == expected

@@ -6,7 +6,13 @@ fn main() {
             .expect("parse manifest");
     print!(
         "{}",
-        sandbox_controller::compose::prepare(&release, "diagnostic", 49231, 249)
-            .expect("prepare compose")
+        sandbox_controller::compose::prepare(
+            &release,
+            "diagnostic",
+            49231,
+            249,
+            &sandbox_controller::compose::NetworkPolicy::default(),
+        )
+        .expect("prepare compose")
     );
 }

@@ -1,7 +1,8 @@
 //! Real Podman acceptance test. Its guard removes only UUID-labelled resources on every exit.
 use sandbox_controller::{
+    compose,
     error::{Error, Result},
-    lifecycle::Controller,
+    lifecycle::{Controller, routes_match_policy},
     manifest::{self, Release},
     process::Runner,
     runtime::Delivery,
@@ -146,7 +147,13 @@ async fn scenario(controller: &mut Controller, guard: &mut Cleanup) -> Result<()
         .await?;
     image.bytes = std::fs::metadata(&archive).map_err(Error::io)?.len();
     image.sha256 = manifest::hash(&std::fs::read(&archive).map_err(Error::io)?);
-    release.desktop = ">=0.1.0, <0.2.0".into();
+    // Desktop compatibility tracks the controller's own version range.
+    let mut parts = env!("CARGO_PKG_VERSION").split('.');
+    let (major, minor) = (
+        parts.next().unwrap_or("1"),
+        parts.next().unwrap_or("0").parse::<u32>().unwrap_or(0),
+    );
+    release.desktop = format!(">={major}.{minor}.0, <{major}.{}.0", minor + 1);
     std::fs::write(
         controller.resources.join("manifest.json"),
         serde_json::to_vec(&release).expect("serializable release"),
@@ -204,6 +211,75 @@ async fn scenario(controller: &mut Controller, guard: &mut Cleanup) -> Result<()
     check(
         read == b"persistent-session",
         "Restart lost persistent data",
+    )?;
+    // The live network implements the secure default: protected baseline only.
+    let network = format!("dsh-desktop-{}-net", guard.owner);
+    let octet = controller.settings.subnet.expect("selected subnet");
+    let inspected = runner.json(&["network", "inspect", &network]).await?;
+    check(
+        routes_match_policy(
+            &inspected[0]["routes"],
+            &compose::NetworkPolicy::default(),
+            octet,
+        ),
+        "The started network did not implement the secure default policy",
+    )?;
+    // A settings edit validates and persists without touching the running
+    // network, and surfaces restart-required until an explicit restart.
+    let test_host = compose::AllowedHost {
+        address: "192.168.127.10/32".into(),
+        label: Some("test-host".into()),
+    };
+    controller.set_network_policy(compose::NetworkPolicy {
+        allowed_hosts: vec![test_host.clone()],
+        ..compose::NetworkPolicy::default()
+    })?;
+    check(
+        controller.status.restart_required,
+        "A policy edit did not request a restart",
+    )?;
+    let inspected = runner.json(&["network", "inspect", &network]).await?;
+    check(
+        !routes_match_policy(
+            &inspected[0]["routes"],
+            &controller.settings.network_policy,
+            octet,
+        ),
+        "A settings edit mutated the active network before restart",
+    )?;
+    controller.restart().await?;
+    let inspected = runner.json(&["network", "inspect", &network]).await?;
+    check(
+        routes_match_policy(
+            &inspected[0]["routes"],
+            &controller.settings.network_policy,
+            octet,
+        ),
+        "Restart did not apply the requested exception route",
+    )?;
+    check(
+        !controller.status.restart_required,
+        "Verified application did not clear restart-required",
+    )?;
+    // Resetting restores the secure default after another explicit restart.
+    controller.set_network_policy(compose::NetworkPolicy::default())?;
+    check(
+        controller.status.restart_required,
+        "Resetting to defaults did not request a restart",
+    )?;
+    controller.restart().await?;
+    let inspected = runner.json(&["network", "inspect", &network]).await?;
+    check(
+        routes_match_policy(
+            &inspected[0]["routes"],
+            &compose::NetworkPolicy::default(),
+            octet,
+        ),
+        "Reset did not restore the secure default policy",
+    )?;
+    check(
+        !controller.status.restart_required,
+        "Verified reset did not clear restart-required",
     )?;
     controller.stop().await?;
     // Simulate a migration crash after a consistent backup, with modified data retained for recovery.

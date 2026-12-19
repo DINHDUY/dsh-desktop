@@ -123,6 +123,92 @@ input {
 [hidden] {
   display: none;
 }
+.policy h2 {
+  margin-bottom: 8px;
+}
+.policy h3 {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 18px 0 6px;
+}
+.policy-intro,
+.policy-note {
+  color: light-dark(#555d6b, #b1b8c5);
+  font-size: 13px;
+  line-height: 1.5;
+  margin: 6px 0;
+}
+.policy-warning {
+  color: light-dark(#7a4e00, #ffd591);
+  background: light-dark(#fff6e0, #38290f);
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.5;
+  padding: 10px 12px;
+  margin: 12px 0;
+}
+.policy-label {
+  display: block;
+  font-size: 13px;
+  margin: 18px 0 2px;
+}
+.policy-list {
+  list-style: none;
+  margin: 6px 0;
+  padding: 0;
+}
+.policy-list:empty {
+  display: none;
+}
+.policy-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  padding: 6px 0;
+  overflow-wrap: anywhere;
+}
+.policy-badge {
+  font-size: 11px;
+  border: 1px solid light-dark(#b9c3d2, #566278);
+  border-radius: 999px;
+  padding: 1px 8px;
+  flex: none;
+}
+.policy-secondary {
+  color: light-dark(#555d6b, #b1b8c5);
+  overflow-wrap: anywhere;
+}
+.policy-remove {
+  font-size: 12px;
+  padding: 4px 10px;
+  margin-left: auto;
+  flex: none;
+}
+.policy-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 8px 0;
+}
+.policy-row input {
+  font: inherit;
+  font-size: 14px;
+  padding: 9px 12px;
+  border: 1px solid light-dark(#b9c3d2, #566278);
+  border-radius: 8px;
+  color: inherit;
+  background: light-dark(#fff, #202631);
+  margin: 0;
+  flex: 1 1 140px;
+  min-width: 0;
+}
+.policy-row button {
+  flex: none;
+}
+#restart-required {
+  color: light-dark(#7a4e00, #ffd591);
+}
 @media (max-width: 480px) {
   main {
     padding: 28px 18px;

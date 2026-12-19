@@ -5,6 +5,7 @@ compile_error!("native-smoke requires debug assertions and cannot enter optimize
 mod smoke;
 use sandbox_controller::{
     auth,
+    compose::{AllowedHost, NetworkPolicy},
     error::{Error, Result},
     lifecycle::{Controller, Phase, Status},
     runtime::Delivery,
@@ -147,6 +148,79 @@ async fn check_updates(window: WebviewWindow, state: State<'_, Arc<AppState>>) -
     snapshot(&state, &controller.status);
     result
 }
+/// Structured network-policy input; compose fragments or command text are never
+/// accepted. All authoritative validation repeats natively in the controller.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NetworkPolicyInput {
+    additional_blocks: Vec<String>,
+    #[serde(default)]
+    allowed_hosts: Vec<AllowedHostInput>,
+}
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AllowedHostInput {
+    address: String,
+    #[serde(default)]
+    label: Option<String>,
+}
+impl From<NetworkPolicyInput> for NetworkPolicy {
+    fn from(input: NetworkPolicyInput) -> Self {
+        Self {
+            additional_blocks: input.additional_blocks,
+            allowed_hosts: input
+                .allowed_hosts
+                .into_iter()
+                .map(|host| AllowedHost {
+                    address: host.address,
+                    label: host.label,
+                })
+                .collect(),
+        }
+    }
+}
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NetworkPolicyView {
+    /// The protected baseline; the UI shows it read-only and never edits it.
+    protected: Vec<String>,
+    additional_blocks: Vec<String>,
+    allowed_hosts: Vec<AllowedHostInput>,
+}
+#[tauri::command]
+async fn get_network_policy(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<NetworkPolicyView> {
+    local(&window)?;
+    let controller = state.controller.lock().await;
+    Ok(NetworkPolicyView {
+        protected: NetworkPolicy::protected_baseline(),
+        additional_blocks: controller.settings.network_policy.additional_blocks.clone(),
+        allowed_hosts: controller
+            .settings
+            .network_policy
+            .allowed_hosts
+            .iter()
+            .map(|host| AllowedHostInput {
+                address: host.address.clone(),
+                label: host.label.clone(),
+            })
+            .collect(),
+    })
+}
+#[tauri::command]
+async fn set_network_policy(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    policy: NetworkPolicyInput,
+) -> Result<()> {
+    local(&window)?;
+    let mut controller = state.controller.lock().await;
+    controller.set_network_policy(policy.into())?;
+    snapshot(&state, &controller.status);
+    Ok(())
+}
 #[tauri::command]
 async fn set_background(
     window: WebviewWindow,
@@ -255,7 +329,9 @@ fn main() {
             cancel,
             check_updates,
             set_background,
-            native_update
+            native_update,
+            get_network_policy,
+            set_network_policy
         ])
         .setup(|app| {
             let resource = app.path().resource_dir()?.join("resources");
