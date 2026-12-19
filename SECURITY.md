@@ -2,10 +2,9 @@
 
 ## Supported versions
 
-| Version         | Supported                                                  |
-| --------------- | ---------------------------------------------------------- |
-| 1.0.1 and later | ✅                                                         |
-| 1.0.0           | ❌ withdrawn (insecure installer removed from the release) |
+| Version         | Supported |
+| --------------- | --------- |
+| 1.0.1 and later | ✅        |
 
 ## Reporting a vulnerability
 
