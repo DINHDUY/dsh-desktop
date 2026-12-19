@@ -4,7 +4,7 @@ A Tauri application that starts an app-owned Podman sandbox and opens its existi
 
 The icon reuses the existing DeepSeek Harness artwork. Its [MIT notice](resources/notices/DeepSeek-MIT.txt) is included in application resources; standalone runtime helpers carry their own sources and notices.
 
-This repository is independent of the parent Harness checkout. Use this directory's scripts and lockfiles. Development/release preparation reads the sibling sandbox compose (`../deepseek-sandbox/podman-compose.yml`, outside this repository); installed applications use packaged resources. The [implementation plan](docs/PLAN.md) remains the acceptance criteria. [Implementation status](docs/STATUS.md) distinguishes tested behavior from remaining release requirements.
+This repository is independent of the parent Harness checkout. Use this directory's scripts and lockfiles. Development/release preparation reads the sibling sandbox compose (`../deepseek-sandbox/podman-compose.yml`, outside this repository); installed applications use packaged resources. The [implementation plan](docs/PLAN.md) remains the acceptance criteria.
 
 ## Why sandboxed with Podman instead of running Harness on the desktop directly
 
@@ -39,7 +39,7 @@ See [configuration](docs/CONFIGURATION.md) for `.env` examples, runtime delivery
 | `pnpm runtime:configure` | Apply trusted runtime delivery from `.env` for development                                        |
 | `pnpm docs:check`        | Local documentation links and whitespace                                                          |
 
-For a development image bundle with a provisioned Podman connection and the sibling harness image already built, run `DSH_DEVELOPMENT=1 DSH_IMAGE_PLATFORM=linux/arm64 pnpm resources:prepare` (use `linux/amd64` on x64). Set `DSH_PODMAN_CONNECTION` explicitly for build-time image operations. Configure trusted runtime delivery with `DSH_RUNTIME_MANIFEST_FILE` and `pnpm runtime:configure`; the desktop creates its own machine instead of selecting the build connection. Start development with `pnpm dev`. Release preparation requires immutable GHCR references; `pnpm build:installer` runs archive and release-input gates before Tauri packaging. With `DSH_DEVELOPMENT=1` and locally prepared development images, `make build-installer` instead writes a development Tauri configuration and skips the signed-release and update-channel gates; such installers are unsigned by default and not publication-ready. [Release preparation](docs/RELEASE.md) describes configuration and signing.
+For a development image bundle with a provisioned Podman connection and the sibling harness image already built, run `DSH_DEVELOPMENT=1 DSH_IMAGE_PLATFORM=linux/arm64 pnpm resources:prepare` (use `linux/amd64` on x64). Set `DSH_PODMAN_CONNECTION` explicitly for build-time image operations. Configure trusted runtime delivery with `DSH_RUNTIME_MANIFEST_FILE` and `pnpm runtime:configure`; the desktop creates its own machine instead of selecting the build connection. Start development with `pnpm dev`. Release preparation requires immutable GHCR references; `pnpm build:installer` runs archive and release-input gates before Tauri packaging. With `DSH_DEVELOPMENT=1` and locally prepared development images, `make build-installer` instead writes a development Tauri configuration and skips the signed-release and update-channel gates; such installers are unsigned by default and not publication-ready. [Configuration](docs/CONFIGURATION.md) describes configuration and signing.
 
 ## Runtime and data
 

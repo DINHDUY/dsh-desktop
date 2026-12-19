@@ -1,6 +1,6 @@
 # Sandbox desktop implementation plan
 
-Implementation progress and executed evidence are tracked in [STATUS.md](STATUS.md). The remaining acceptance criteria below still apply; a partial native build does not complete this plan.
+The remaining acceptance criteria below still apply; a partial native build does not complete this plan.
 
 Build a Tauri desktop application that starts the Podman sandbox and displays its existing web interface. Each installer includes every runtime image required by its compose configuration as a platform-specific tar archive. The app reuses cached images, downloads compatible container releases from GitHub Container Registry, and applies them at a safe restart.
 

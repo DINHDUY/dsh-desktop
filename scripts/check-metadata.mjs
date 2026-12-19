@@ -3,11 +3,10 @@ import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// Guard for security review SR-04: tracked files must not carry personal
-// email addresses or absolute host-specific paths. Files under docs that
-// quote security findings are allowlisted below.
+// Guard: tracked files must not carry personal email addresses or
+// absolute host-specific paths.
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const allowlist = new Set(["docs/SECURITY-REVIEW-2026-12-18.md"]);
+const allowlist = new Set();
 const rules = [
   {
     name: "personal email address",

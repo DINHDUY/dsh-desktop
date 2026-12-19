@@ -124,7 +124,7 @@ The file can use this structure:
 
 This illustrates the schema, not an available download. Each artifact needs a real HTTPS URL, its actual trusted lowercase SHA-256 and a simple filename without directory components. The `tools` archive must contain the complete native Podman distribution and standalone provider when it supplies both components. Alternatively, configure separate `podman` and `provider` artifacts. macOS/Windows also require a compatible `machine` image; Linux uses rootless local Podman.
 
-Apply the delivery configuration with `make runtime-configure`, which writes `resources/runtime.json`. Once runtime delivery and image resources are prepared, `make dev` opens the development app. Existing compatible installations are reused; the app verifies downloads and private tool files before execution. Platform delivery requirements and supported installer paths are described in [RELEASE.md](RELEASE.md).
+Apply the delivery configuration with `make runtime-configure`, which writes `resources/runtime.json`. Once runtime delivery and image resources are prepared, `make dev` opens the development app. Existing compatible installations are reused; the app verifies downloads and private tool files before execution.
 
 `DSH_PODMAN_BUNDLE_DIRECTORY` is optional and used by `make runtime-prepare`. It points to a complete native distribution containing `bin/podman` (`bin/podman.exe` on Windows), supporting binaries and `NOTICE.txt`, for example `/absolute/path/verified-podman-distribution`. It is not simply the path to your installed Podman executable. Blank builds only the standalone compose/Python helper.
 
@@ -165,7 +165,7 @@ APPLE_TEAM_ID=ABCDE12345
 
 `DSH_WINDOWS_SIGN_COMMAND` is only needed on Windows. It must invoke the signing tool configured on that runner; leave it blank on macOS/Linux. Reference runner-provided signing credentials rather than placing passwords inside a public command variable.
 
-After exporting your actual local signing/configuration variables, `make build-installer` verifies resources and release prerequisites, then runs Tauri packaging. The available publication and metadata commands are described in [RELEASE.md](RELEASE.md).
+After exporting your actual local signing/configuration variables, `make build-installer` verifies resources and release prerequisites, then runs Tauri packaging. The publication and metadata scripts live in [scripts/release.mjs](../scripts/release.mjs).
 
 Signing secrets may also live in a git-ignored `.credentials` file at the repository root. Every `pnpm` script and the Tauri build load `.env` first and then `.credentials`, so values there override `.env` without exporting anything (`make build-installer` works the same). Keys use `KEY=value` lines; quote values containing spaces. Populate `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` and `TAURI_SIGNING_PRIVATE_KEY` there to build signed installers; Tauri notarizes the bundle automatically when `APPLE_ID`, `APPLE_PASSWORD` and `APPLE_TEAM_ID` are set, and staples the notarization ticket so the app runs on other machines. Keep secrets out of `.env` and version control.
 
@@ -183,4 +183,4 @@ The current workflow expects these GitHub Secrets:
 
 The workflow supplies `GITHUB_TOKEN` for GHCR and GitHub Release publication automatically. `DSH_CONTAINER_SIGNING_KEY_FILE` and `DSH_RUNTIME_MANIFEST_FILE` name local files; their corresponding CI values are supplied through secrets or delivery JSON variables. Native targets and image platforms are selected by the release matrix.
 
-Complete runtime distributions and signed installation acceptance remain outstanding in [STATUS.md](STATUS.md). Filling these fields supplies configuration; release preparation still requires real verified artifacts and the documented platform checks.
+Filling these fields supplies configuration; release preparation still requires real verified artifacts and the documented platform checks.

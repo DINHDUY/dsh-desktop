@@ -26,7 +26,7 @@ Please include:
 This is a solo-maintained project. The goal is an initial acknowledgement
 within one week and a triage decision (or a request for more information)
 shortly after. Fixes follow the project's release cadence described in
-[docs/RELEASE.md](docs/RELEASE.md).
+[docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
 ## Scope notes
 
