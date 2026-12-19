@@ -4,15 +4,15 @@ This plan closes the findings from the [December 18, 2026 security review](SECUR
 
 ## Current status (verified 2026-12-18)
 
-| Finding | State | Evidence |
-| --- | --- | --- |
-| SR-01 dependency advisories | Closed | Pins updated, `Cargo.lock` regenerated, `pnpm audit` clean, `pnpm run audit` gate passes locally and in CI |
-| SR-02 hard-coded private-network exceptions | Closed | Removed; replaced by a settings-owned `NetworkPolicy` with the protected baseline; shipped 1.0.0 installer withdrawn from the release |
-| SR-06 Vite advisory | Closed | `vite ^8.4.4` (advisory patched at 8.3.7); loopback bind retained |
-| SR-04 history rewrite | Closed for published history | History rewritten with `1316221+DINHDUY@users.noreply.github.com` identities and force-pushed; disclosed identifiers stay disclosed |
-| SR-03 key hygiene | Partial | Container-channel key rotated to a new Ed25519 root; `.credentials` and `keys/` are mode `0600`; unreachable key blobs purged (`git fsck` clean). Remaining: updater key, Apple app password, key storage location |
-| SR-04 tree hygiene | Partial | Commit email still personal in this checkout's config; `memory.md`/`STATUS.md` still carry host-specific context |
-| SR-05 governance | Open | No `SECURITY.md`, `CODEOWNERS`, or Dependabot config; secret scanning, push protection and security updates disabled; `main` unprotected |
+| Finding                                     | State                        | Evidence                                                                                                                                                                                                           |
+| ------------------------------------------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| SR-01 dependency advisories                 | Closed                       | Pins updated, `Cargo.lock` regenerated, `pnpm audit` clean, `pnpm run audit` gate passes locally and in CI                                                                                                         |
+| SR-02 hard-coded private-network exceptions | Closed                       | Removed; replaced by a settings-owned `NetworkPolicy` with the protected baseline; shipped 1.0.0 installer withdrawn from the release                                                                              |
+| SR-06 Vite advisory                         | Closed                       | `vite ^8.4.4` (advisory patched at 8.3.7); loopback bind retained                                                                                                                                                  |
+| SR-04 history rewrite                       | Closed for published history | History rewritten with `1316221+DINHDUY@users.noreply.github.com` identities and force-pushed; disclosed identifiers stay disclosed                                                                                |
+| SR-03 key hygiene                           | Partial                      | Container-channel key rotated to a new Ed25519 root; `.credentials` and `keys/` are mode `0600`; unreachable key blobs purged (`git fsck` clean). Remaining: updater key, Apple app password, key storage location |
+| SR-04 tree hygiene                          | Partial                      | Commit email still personal in this checkout's config; `memory.md`/`STATUS.md` still carry host-specific context                                                                                                   |
+| SR-05 governance                            | Open                         | No `SECURITY.md`, `CODEOWNERS`, or Dependabot config; secret scanning, push protection and security updates disabled; `main` unprotected                                                                           |
 
 ## Increment 1 — finish local secret hygiene (SR-03 remainder)
 

@@ -1,0 +1,11 @@
+# Normalize line endings to LF on every platform so formatting checks agree.
+* text=auto eol=lf
+
+# Never touch binary artifacts.
+*.tar binary
+*.png binary
+*.ico binary
+*.icns binary
+*.dmg binary
+*.exe binary
+*.msi binary

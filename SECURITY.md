@@ -2,10 +2,10 @@
 
 ## Supported versions
 
-| Version | Supported |
-| --- | --- |
-| 1.0.1 and later | ✅ |
-| 1.0.0 | ❌ withdrawn (insecure installer removed from the release) |
+| Version         | Supported                                                  |
+| --------------- | ---------------------------------------------------------- |
+| 1.0.1 and later | ✅                                                         |
+| 1.0.0           | ❌ withdrawn (insecure installer removed from the release) |
 
 ## Reporting a vulnerability
 
@@ -36,4 +36,4 @@ shortly after. Fixes follow the project's release cadence described in
   policy bypass, or compromise of a signed update channel).
 - Disclosed historical identifiers and the pre-rotation signing keys are
   treated as disclosed; do not report their prior existence, but do report any
-  *new* exposure of signing material.
+  _new_ exposure of signing material.

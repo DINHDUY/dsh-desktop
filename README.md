@@ -4,7 +4,7 @@ A Tauri application that starts an app-owned Podman sandbox and opens its existi
 
 The icon reuses the existing DeepSeek Harness artwork. Its [MIT notice](resources/notices/DeepSeek-MIT.txt) is included in application resources; standalone runtime helpers carry their own sources and notices.
 
-This repository is independent of the parent Harness checkout. Use this directory's scripts and lockfiles. Development/release preparation reads [the sibling sandbox compose](../deepseek-sandbox/podman-compose.yml); installed applications use packaged resources. The [implementation plan](docs/PLAN.md) remains the acceptance criteria. [Implementation status](docs/STATUS.md) distinguishes tested behavior from remaining release requirements.
+This repository is independent of the parent Harness checkout. Use this directory's scripts and lockfiles. Development/release preparation reads the sibling sandbox compose (`../deepseek-sandbox/podman-compose.yml`, outside this repository); installed applications use packaged resources. The [implementation plan](docs/PLAN.md) remains the acceptance criteria. [Implementation status](docs/STATUS.md) distinguishes tested behavior from remaining release requirements.
 
 ## Why sandboxed with Podman instead of running Harness on the desktop directly
 
