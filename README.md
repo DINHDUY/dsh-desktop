@@ -6,6 +6,14 @@ The icon reuses the existing DeepSeek Harness artwork. Its [MIT notice](resource
 
 This repository is independent of the parent Harness checkout. Use this directory's scripts and lockfiles. Development/release preparation reads [the sibling sandbox compose](../deepseek-sandbox/podman-compose.yml); installed applications use packaged resources. The [implementation plan](docs/PLAN.md) remains the acceptance criteria. [Implementation status](docs/STATUS.md) distinguishes tested behavior from remaining release requirements.
 
+## Why sandboxed with Podman instead of running Harness on the desktop directly
+
+DeepSeek Harness is an agent: a language model chooses which commands to run, and running it directly on your Mac means those commands inherit your full user permissions. A wrong `rm`, a bad edit, or instructions hidden in a web page the agent reads (prompt injection) would reach your home directory, SSH keys, cloud credentials and every loopback service on your network. The same argument applies to the harness's fast-moving dependency tree: the supply-chain surface of a native install is everything npm installs for you.
+
+DSH Desktop keeps the Harness experience — the same authenticated web interface — but executes it inside a disposable, hardened container so a mistake stays inside the box. Podman is the runtime that makes this practical without a privileged daemon: containers run rootless from end to end (non-root `dshuser` in the image, a dedicated rootless machine for the app), the application owns and labels every machine, network and volume it creates, and startup refuses weakened isolation (for example enabled IPv6 or missing blackhole routes). The container's WebView deliberately has no Podman socket, no native commands and no shell access, enforced by an automated smoke test.
+
+A native install also leaves lifecycle and cleanup as manual hygiene: no single owner for images, volumes or background processes. Here the desktop owns its resources explicitly — labelled for removal, sessions preserved in a named volume, and uninstall never touching anything belonging to another installation or workload.
+
 ## Build and checks
 
 Use Rust 1.99.1, Node 26.13.0 and pnpm 12.18.0. Install pnpm with `npm install --global pnpm@12.18.0`, then `pnpm install --frozen-lockfile`. Rust's pinned toolchain installs through rustup. macOS requires Xcode command-line tools; Windows requires MSVC C++ build tools and WebView2; Linux requires WebKitGTK 4.1, appindicator, librsvg and patchelf development packages. The [CI matrix](.github/workflows/checks.yml) uses the same commands.
