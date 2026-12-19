@@ -49,13 +49,36 @@ fn find(name: &str, private: &Path) -> Option<PathBuf> {
         .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
         .map(|dir| dir.join(&executable))
         .find(|p| p.is_file());
-    found.or_else(|| {
-        if cfg!(windows) && name == "podman" {
-            windows_installation()
-        } else {
-            None
-        }
-    })
+    found.or_else(|| installation(name))
+}
+/// Launching from the GUI inherits only launchd's bare PATH, which omits the
+/// common system Podman locations, so well-defined prefixes are checked after
+/// PATH on macOS (Windows has its own single installation location).
+fn installation(name: &str) -> Option<PathBuf> {
+    let executable = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    };
+    if cfg!(target_os = "macos") {
+        // The official installer installs under /opt/podman; Homebrew uses
+        // /opt/homebrew on Apple Silicon and /usr/local on Intel.
+        first_existing(
+            &["/opt/podman/bin", "/opt/homebrew/bin", "/usr/local/bin"],
+            &executable,
+        )
+    } else if cfg!(windows) && name == "podman" {
+        windows_installation()
+    } else {
+        None
+    }
+}
+/// The first existing executable among the candidate prefixes.
+pub fn first_existing(prefixes: &[&str], executable: &str) -> Option<PathBuf> {
+    prefixes
+        .iter()
+        .map(|prefix| Path::new(prefix).join(executable))
+        .find(|path| path.is_file())
 }
 /// Download destinations and checksums are trusted build resources, never supplied by web content.
 pub async fn download(
