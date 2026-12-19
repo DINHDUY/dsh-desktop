@@ -1,0 +1,17 @@
+{
+  "podman": {
+    "url": "https://github.com/containers/podman/releases/download/v6.1.4/podman-installer-macos-arm64.pkg",
+    "sha256": "48f675622f66233ca2116e67fdab41ed9dbcc25b48b78a8e6ef0be6549031d22",
+    "filename": "podman-installer-macos-arm64.pkg"
+  },
+  "provider": {
+    "url": "https://github.com/DINHDUY/dsh-desktop/releases/download/v1-0-0/tools-macos-aarch64.tar",
+    "sha256": "4b138143da91bb8fbd0fa60cdab4841aa02eef01850d70b5507b812ee7aab8ba",
+    "filename": "tools-macos-aarch64.tar"
+  },
+  "machine": {
+    "url": "https://github.com/containers/podman-machine-os/releases/download/v6.1.4/podman-machine.aarch64.applehv.raw.zst",
+    "sha256": "d92af11c2980615ad1645fd36999f5abb53e4118a7a19fc981fbaccf57de1737",
+    "filename": "podman-machine.aarch64.applehv.raw.zst"
+  }
+}

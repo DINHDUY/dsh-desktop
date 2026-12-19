@@ -1,4 +1,4 @@
-# DeepSeek sandbox desktop
+# DSH Desktop
 
 A Tauri application that starts an app-owned Podman sandbox and opens its existing authenticated web interface. The native controller owns runtime setup, resource isolation, image archives and recovery. The container WebView has no native commands; the bundled startup interface owns setup controls.
 
@@ -9,6 +9,10 @@ This repository is independent of the parent Harness checkout. Use this director
 ## Build and checks
 
 Use Rust 1.99.1, Node 26.13.0 and pnpm 12.18.0. Install pnpm with `npm install --global pnpm@12.18.0`, then `pnpm install --frozen-lockfile`. Rust's pinned toolchain installs through rustup. macOS requires Xcode command-line tools; Windows requires MSVC C++ build tools and WebView2; Linux requires WebKitGTK 4.1, appindicator, librsvg and patchelf development packages. The [CI matrix](.github/workflows/checks.yml) uses the same commands.
+
+The [Makefile](Makefile) provides shortcuts for every package script. Run `make` or `make help` to list targets, `make install` for a frozen-lockfile install, and `make check` for the shared checks. Use hyphens for script separators, such as `make test-native`. Override the pnpm executable with `PNPM=/path/to/pnpm` and pass extra arguments with `ARGS`, for example `make release-native ARGS=collect`.
+
+See [configuration](docs/CONFIGURATION.md) for `.env` examples, runtime delivery, signing keys and GitHub variables/secrets.
 
 | Command                  | Evidence                                                                                          |
 | ------------------------ | ------------------------------------------------------------------------------------------------- |
@@ -25,7 +29,7 @@ Use Rust 1.99.1, Node 26.13.0 and pnpm 12.18.0. Install pnpm with `npm install -
 | `pnpm runtime:configure` | Apply trusted runtime delivery from `.env` for development                                        |
 | `pnpm docs:check`        | Local documentation links and whitespace                                                          |
 
-For a development image bundle with a provisioned Podman connection and the sibling harness image already built, run `DSH_DEVELOPMENT=1 DSH_IMAGE_PLATFORM=linux/arm64 pnpm resources:prepare` (use `linux/amd64` on x64). Set `DSH_PODMAN_CONNECTION` explicitly for build-time image operations. Configure trusted runtime delivery with `DSH_RUNTIME_MANIFEST_FILE` and `pnpm runtime:configure`; the desktop creates its own machine instead of selecting the build connection. Start development with `pnpm dev`. Release preparation requires immutable GHCR references; `pnpm build:installer` runs archive and release-input gates before Tauri packaging. [Release preparation](docs/RELEASE.md) describes configuration and signing.
+For a development image bundle with a provisioned Podman connection and the sibling harness image already built, run `DSH_DEVELOPMENT=1 DSH_IMAGE_PLATFORM=linux/arm64 pnpm resources:prepare` (use `linux/amd64` on x64). Set `DSH_PODMAN_CONNECTION` explicitly for build-time image operations. Configure trusted runtime delivery with `DSH_RUNTIME_MANIFEST_FILE` and `pnpm runtime:configure`; the desktop creates its own machine instead of selecting the build connection. Start development with `pnpm dev`. Release preparation requires immutable GHCR references; `pnpm build:installer` runs archive and release-input gates before Tauri packaging. With `DSH_DEVELOPMENT=1` and locally prepared development images, `make build-installer` instead writes a development Tauri configuration and skips the signed-release and update-channel gates; such installers are unsigned by default and not publication-ready. [Release preparation](docs/RELEASE.md) describes configuration and signing.
 
 ## Runtime and data
 

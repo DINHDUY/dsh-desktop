@@ -8,7 +8,7 @@ test("startup failure stays visible and actions fit narrow light and dark window
     await page.setViewportSize({ width: 380, height: 720 });
     await page.goto("/");
     await expect(
-      page.getByRole("heading", { name: "DeepSeek sandbox", exact: true }),
+      page.getByRole("heading", { name: "DSH Desktop", exact: true }),
     ).toBeVisible();
     await expect(page.getByRole("alert")).toContainText(
       "Cannot reach the desktop controller",

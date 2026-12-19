@@ -2,7 +2,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signer, SigningKey};
 use sandbox_controller::{
     auth, compose,
-    lifecycle::overlaps,
+    lifecycle::{overlaps, routes_match_policy},
     manifest::{self, Image, Release},
     storage::{Settings, Store},
     updates,
@@ -95,9 +95,36 @@ fn desktop_compose_preserves_restrictions_and_owns_resources() {
         actual["volumes"]["deepseek-harness-dev-data"]["name"].as_str(),
         Some("dsh-desktop-test-owner-data")
     );
+    // The rendered network keeps every source blackhole restriction and appends
+    // each documented single-host exception through the selected subnet gateway.
+    let rendered_routes = actual["networks"]["default"]["x-podman.routes"]
+        .as_sequence()
+        .unwrap();
+    let source_routes = original["networks"]["default"]["x-podman.routes"]
+        .as_sequence()
+        .unwrap();
     assert_eq!(
-        actual["networks"]["default"]["x-podman.routes"],
-        original["networks"]["default"]["x-podman.routes"]
+        &rendered_routes[..source_routes.len()],
+        source_routes.as_slice()
+    );
+    assert_eq!(
+        rendered_routes.len(),
+        source_routes.len() + compose::EXCEPTIONS.len()
+    );
+    let expected: Vec<String> = compose::EXCEPTIONS
+        .iter()
+        .map(|route| format!("{route},10.89.219.1"))
+        .collect();
+    let appended: Vec<Option<&str>> = rendered_routes[source_routes.len()..]
+        .iter()
+        .map(|r| r.as_str())
+        .collect();
+    assert_eq!(
+        appended,
+        expected
+            .iter()
+            .map(|r| Some(r.as_str()))
+            .collect::<Vec<_>>()
     );
     let mut unsafe_release = r.clone();
     unsafe_release.compose = unsafe_release
@@ -219,6 +246,38 @@ fn store_locks_instances_and_keeps_persistent_data_outside_cache_cleanup() {
     assert!(store.settings().unwrap().background);
     drop(store);
     assert!(Store::open(data, cache).is_ok());
+}
+#[test]
+fn inspected_routes_must_exactly_match_the_rendered_egress_policy() {
+    use serde_json::json;
+    // Podman reports blackhole routes by type and gateway routes with route_type
+    // "unicast" plus the next hop.
+    let mut routes: Vec<serde_json::Value> = compose::BLOCKED
+        .iter()
+        .map(|route| {
+            let (destination, kind) = route.split_once(',').unwrap();
+            json!({ "destination": destination, "route_type": kind })
+        })
+        .collect();
+    for exception in compose::EXCEPTIONS {
+        routes.push(json!({
+            "destination": exception,
+            "gateway": "10.89.219.1",
+            "route_type": "unicast",
+        }));
+    }
+    let compliant = json!(routes);
+    assert!(routes_match_policy(&compliant, 219));
+    // A network created before the last exception route existed keeps stale routes.
+    let stale = json!(routes[..routes.len() - 1]);
+    assert!(!routes_match_policy(&stale, 219));
+    // The exception must point at the selected subnet's gateway.
+    assert!(!routes_match_policy(&compliant, 210));
+    let mut extra = routes.clone();
+    extra.push(json!({ "destination": "10.1.0.0/16", "route_type": "blackhole" }));
+    assert!(!routes_match_policy(&json!(extra), 219));
+    assert!(!routes_match_policy(&json!([]), 219));
+    assert!(!routes_match_policy(&json!("routes"), 219));
 }
 #[test]
 fn subnets_reject_broad_and_narrow_overlaps() {

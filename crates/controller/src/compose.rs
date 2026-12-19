@@ -15,6 +15,15 @@ pub const BLOCKED: &[&str] = &[
     "192.168.0.0/16,blackhole",
     "100.64.0.0/10,blackhole",
 ];
+/// Hosts explicitly allowed to leave the egress restrictions (the source
+/// compose documents this "<ip>/32,<stack gateway>" escape hatch). The
+/// rendered routes use the selected desktop subnet gateway.
+pub const LAN_EXCEPTION: &str = "192.0.2.119/32";
+/// Tailscale node `host.example.invalid` (resolved 2026-12-18). Its CGNAT
+/// address falls inside the blackholed 100.64.0.0/10 range.
+pub const TAILNET_EXCEPTION: &str = "192.0.2.86/32";
+/// Every single-host exception appended to the blocked ranges.
+pub const EXCEPTIONS: &[&str] = &[LAN_EXCEPTION, TAILNET_EXCEPTION];
 fn bad() -> Error {
     Error::invalid(
         "The compose configuration contains unsupported isolation settings. Rebuild a compatible release.",
@@ -172,6 +181,22 @@ pub fn prepare(release: &Release, owner: &str, port: u16, subnet_octet: u8) -> R
     ))
     .map_err(|_| bad())?;
     set(network, "ipam", ipam);
+    // Append the documented single-host exceptions through the stack gateway;
+    // their more specific /32 prefixes override the blackhole routes inside the VM.
+    let routes = network
+        .get("x-podman.routes")
+        .and_then(Value::as_sequence)
+        .map(|sequence| {
+            let mut routes: Vec<Value> = sequence.clone();
+            routes.extend(
+                EXCEPTIONS
+                    .iter()
+                    .map(|route| value(&format!("{route},10.89.{subnet_octet}.1"))),
+            );
+            Value::Sequence(routes)
+        })
+        .ok_or_else(bad)?;
+    set(network, "x-podman.routes", routes);
     let volumes = map(root.get_mut("volumes").ok_or_else(bad)?)?;
     if volumes.len() != 1 {
         return Err(bad());

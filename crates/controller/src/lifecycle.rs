@@ -200,6 +200,7 @@ impl Controller {
         let rendered = compose::prepare(release, &self.settings.owner, port, subnet)?;
         let path = self.store.data.join("compose.yml");
         atomic(&path, rendered.as_bytes())?;
+        self.reconcile_network(subnet).await?;
         self.prepare_volume().await?;
         self.port = Some(port);
         self.transition(Phase::Starting);
@@ -415,6 +416,47 @@ impl Controller {
             "No isolated desktop subnet is available. Review existing Podman networks.",
         ))
     }
+    /// `compose up` reuses an existing network without reapplying `x-podman.routes`,
+    /// so a network created by an older release (or a partially provisioned retry)
+    /// can carry stale egress routes forever. Recreate an idle owned network whose
+    /// routes no longer match the rendered policy; an attached network fails closed.
+    async fn reconcile_network(&self, subnet_octet: u8) -> Result<()> {
+        let name = format!("{}-net", self.project());
+        let networks = self
+            .runner()?
+            .json(&["network", "ls", "--format", "json"])
+            .await?;
+        let exists = networks
+            .as_array()
+            .ok_or_else(|| Error::new("network", "Cannot enumerate Podman networks."))?
+            .iter()
+            .any(|network| network["name"].as_str() == Some(name.as_str()));
+        if !exists {
+            return Ok(());
+        }
+        let inspected = self.runner()?.json(&["network", "inspect", &name]).await?;
+        let inspected = inspected[0].clone();
+        if inspected["labels"][compose::OWNER_LABEL] != self.settings.owner {
+            return Err(Error::new(
+                "ownership",
+                "The desktop network is owned by another installation.",
+            ));
+        }
+        if routes_match_policy(&inspected["routes"], subnet_octet) {
+            return Ok(());
+        }
+        if !inspected["containers"]
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+        {
+            return Err(Error::new(
+                "network_busy",
+                "The desktop network is used by another workload. Stop that workload before replacing its egress routes.",
+            ));
+        }
+        self.runner()?.podman(&["network", "rm", &name], 30).await?;
+        Ok(())
+    }
     pub async fn verify_isolation(&self, release: &Release) -> Result<()> {
         let port = self
             .port
@@ -568,7 +610,7 @@ impl Controller {
                 "The compose provider did not install the required blackhole routes.",
             )
         })?;
-        if routes.len() != compose::BLOCKED.len() {
+        if routes.len() != compose::BLOCKED.len() + compose::EXCEPTIONS.len() {
             return Err(Error::new(
                 "isolation",
                 "The desktop network contains unexpected routes. Startup was rejected.",
@@ -585,6 +627,19 @@ impl Controller {
                 return Err(Error::new(
                     "isolation",
                     "The compose provider did not preserve an egress restriction.",
+                ));
+            }
+        }
+        // Every documented single-host exception must route through the stack gateway.
+        let gateway = format!("10.89.{}.1", self.settings.subnet.expect("selected subnet"));
+        for exception in compose::EXCEPTIONS {
+            if !routes
+                .iter()
+                .any(|r| r["destination"] == *exception && r["gateway"] == gateway)
+            {
+                return Err(Error::new(
+                    "isolation",
+                    "The compose provider did not preserve the allowed host exceptions.",
                 ));
             }
         }
@@ -922,6 +977,37 @@ pub fn update_state(settings: &Settings) -> &'static str {
     } else {
         "current"
     }
+}
+/// Summarize one inspected Podman route as "<destination>,<effective>" where the
+/// effective value is its gateway for routed entries, or its type for
+/// blackhole/unreachable/prohibit entries.
+fn route_signature(route: &serde_json::Value) -> Option<String> {
+    let destination = route["destination"].as_str()?;
+    if let Some(gateway) = route["gateway"].as_str() {
+        return Some(format!("{destination},{gateway}"));
+    }
+    let kind = route["route_type"]
+        .as_str()
+        .or_else(|| route["type"].as_str())?;
+    Some(format!("{destination},{kind}"))
+}
+/// True exactly when the inspected Podman routes implement the rendered egress
+/// policy: every blocked range as a blackhole route plus each single-host
+/// exception through the selected subnet gateway, with no extra routes.
+pub fn routes_match_policy(routes: &serde_json::Value, subnet_octet: u8) -> bool {
+    let Some(actual) = routes.as_array() else {
+        return false;
+    };
+    let mut expected: std::collections::BTreeSet<String> = compose::BLOCKED
+        .iter()
+        .map(|route| (*route).to_owned())
+        .collect();
+    for exception in compose::EXCEPTIONS {
+        expected.insert(format!("{exception},10.89.{subnet_octet}.1"));
+    }
+    let actual: std::collections::BTreeSet<String> =
+        actual.iter().filter_map(route_signature).collect();
+    actual.len() == expected.len() && actual == expected
 }
 /// Reject CIDR overlap, including broad existing networks. Invalid CIDRs conservatively occupy space.
 pub fn overlaps(cidr: &str, octet: u8) -> bool {

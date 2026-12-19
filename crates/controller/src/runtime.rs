@@ -28,6 +28,12 @@ pub struct Delivery {
     pub provider: Option<Artifact>,
     pub machine: Option<Artifact>,
 }
+/// Podman machine names are limited to 30 characters, so the owner identifier
+/// is hashed to a fixed-length suffix. The full owner stays in the ownership record.
+pub fn machine_name(owner: &str) -> String {
+    let digest = crate::manifest::hash(owner.as_bytes());
+    format!("dsh-desktop-{}", &digest[..18])
+}
 fn find(name: &str, private: &Path) -> Option<PathBuf> {
     let executable = if cfg!(windows) {
         format!("{name}.exe")
@@ -290,7 +296,7 @@ pub async fn discover(
             ));
         }
     }
-    let machine = format!("dsh-desktop-{owner}");
+    let machine = machine_name(owner);
     let mut list = runner.command();
     list.args(["machine", "list", "--format", "json"]);
     let machines: serde_json::Value = serde_json::from_slice(&execute(list, 30, &cancel).await?)

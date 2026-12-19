@@ -56,7 +56,7 @@ fn product(app: &tauri::AppHandle, url: &str, port: u16) -> Result<()> {
         .parse()
         .map_err(|_| Error::new("webview", "Cannot open the authenticated UI."))?;
     let builder = WebviewWindowBuilder::new(app, "product", WebviewUrl::External(url))
-        .title("DeepSeek sandbox")
+        .title("DSH Desktop")
         .inner_size(1200.0, 800.0)
         .on_navigation(move |candidate| {
             let allowed = auth::same_origin(candidate, port);

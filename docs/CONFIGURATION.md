@@ -1,0 +1,175 @@
+# Configuration
+
+Configure local development through a root `.env` file copied from [.env.example](../.env.example). Most fields are only needed for release builds and publication. Keep `.env` and private signing keys outside version control; public verification keys are bundled into the app.
+
+Examples below use fictional owners, URLs and keys. Replace angle-bracket placeholders with actual values before running commands. Run commands from the repository root with the [pinned toolchain](../README.md).
+
+## Local development and tests
+
+For an Apple Silicon Mac with the sibling sandbox image already built and a running supported Podman machine:
+
+```dotenv
+DSH_DEVELOPMENT=1
+DSH_IMAGE_PLATFORM=linux/arm64
+DSH_DEVELOPMENT_IMAGE=localhost/deepseek-harness:latest
+
+DSH_PODMAN_CONNECTION=podman-machine-default
+
+DSH_TEST_CONNECTION=podman-machine-default
+DSH_TEST_PODMAN=/opt/homebrew/bin/podman
+DSH_TEST_PROVIDER=/opt/homebrew/bin/podman-compose
+```
+
+| Variable                               | Purpose                                                                                                                      |
+| -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `DSH_DEVELOPMENT`                      | `1` permits local development images. Use `0` for production releases.                                                       |
+| `DSH_IMAGE_PLATFORM`                   | `linux/arm64` for ARM64, including Apple Silicon; `linux/amd64` for Intel/AMD x64. Containers use Linux on every desktop OS. |
+| `DSH_DEVELOPMENT_IMAGE`                | Image already present in Podman. Blank uses the sibling compose's image.                                                     |
+| `DSH_PODMAN_CONNECTION`                | Podman connection used when preparing image archives.                                                                        |
+| `DSH_TEST_CONNECTION`                  | Connection used by real Podman/native tests. Blank selects rootless local Podman on Linux.                                   |
+| `DSH_TEST_PODMAN`, `DSH_TEST_PROVIDER` | Executable paths. Blank searches `PATH`. Native tests can use a packaged helper without a globally installed provider.       |
+| `DSH_TEST_TOOLS_ARCHIVE`               | Optional absolute path to a helper tar, such as `/absolute/path/tools-macos-aarch64.tar`, verified before installation.      |
+
+Find your available connection names with `podman system connection list`. The build/test connection does not select the desktop app's machine. macOS and Windows app startup use a dedicated app-owned machine and require the runtime delivery configuration below.
+
+Resource, runtime and release package scripts load `.env` automatically through Node. The Makefile forwards the existing package scripts; it does not globally load `.env`. Real tests read exported process variables, and the Tauri build process needs exported signing variables. The app reads generated resource JSON rather than `.env` directly.
+
+On macOS/Linux, export your configured `.env` before tests or signed builds. Quote values containing spaces and keep the file compatible with shell assignment syntax:
+
+```sh
+set -a
+. ./.env
+set +a
+
+make resources-prepare
+make test-podman
+make test-native
+```
+
+On Windows, set the corresponding process environment variables in your shell or runner. GitHub workflows explicitly supply their configured variables and secrets. See [README](../README.md) for prerequisites and [Makefile](../Makefile) for command shortcuts.
+
+## Release destinations and image identity
+
+```dotenv
+DSH_DEVELOPMENT=0
+
+DSH_GITHUB_OWNER=example-org
+DSH_GITHUB_REPOSITORY=deepseek-sandbox-desktop
+
+DSH_IMAGE_NAME=deepseek-sandbox
+DSH_IMAGE_REPOSITORY="ghcr.io/example-org/deepseek-sandbox@sha256:<actual-64-hex-digest>"
+
+DSH_SANDBOX_REPOSITORY=example-org/deepseek-sandbox
+DSH_SANDBOX_REVISION="<actual-40-character-git-commit>"
+
+DSH_RELEASE_VERSION=release-1
+DSH_RELEASE_SEQUENCE=1
+
+DSH_CONTAINER_UPDATE_URL=https://example-org.github.io/deepseek-sandbox-desktop/container-channel.json
+DSH_NATIVE_UPDATE_URL=https://example-org.github.io/deepseek-sandbox-desktop/native-channel.json
+```
+
+| Variable                   | Required value                                                                                                                    |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `DSH_GITHUB_OWNER`         | GitHub username or organization.                                                                                                  |
+| `DSH_GITHUB_REPOSITORY`    | Destination repository name without the owner prefix.                                                                             |
+| `DSH_IMAGE_NAME`           | GHCR image name used by the release workflow.                                                                                     |
+| `DSH_IMAGE_REPOSITORY`     | Full immutable GHCR reference with the actual Linux platform manifest digest. Production rejects mutable tags such as `:latest`.  |
+| `DSH_SANDBOX_REPOSITORY`   | Source repository in `owner/repository` format, containing the sandbox Containerfile and compose. Used by CI.                     |
+| `DSH_SANDBOX_REVISION`     | Exact 40-character source commit used by CI.                                                                                      |
+| `DSH_RELEASE_VERSION`      | Container release identifier, such as `release-1`. Lowercase letters, digits, hyphens and underscores are accepted; dots are not. |
+| `DSH_RELEASE_SEQUENCE`     | Positive integer that increases with each container release: `1`, `2`, `3` and onward.                                            |
+| `DSH_CONTAINER_UPDATE_URL` | Actual HTTPS location of the signed container update feed.                                                                        |
+| `DSH_NATIVE_UPDATE_URL`    | Actual HTTPS location of the native updater feed.                                                                                 |
+
+Prepare separate `linux/arm64` and `linux/amd64` image archives from the same source revision, with the corresponding actual platform digests. Production containers currently require public GHCR access. The desktop version comes from the package/Cargo/Tauri manifests, currently `0.1.0`; `DSH_RELEASE_VERSION` names the container release and does not change the desktop version.
+
+## Runtime provisioning
+
+Point to a trusted delivery JSON file for your native platform:
+
+```dotenv
+DSH_RUNTIME_MANIFEST_FILE=./runtime-macos-arm64.json
+```
+
+The [starter manifest](../runtime-macos-arm64.json) contains explicit URL/checksum placeholders for a complete tools bundle and a compatible machine image. Replace them with verified artifact values and adjust the example filenames to match the selected distributions before running `make runtime-configure`. The configuration gate rejects unfinished placeholders.
+
+The file can use this structure:
+
+```json
+{
+  "tools": {
+    "url": "https://downloads.example.org/tools-macos-aarch64.tar",
+    "sha256": "<actual-64-lowercase-hex-sha256>",
+    "filename": "tools-macos-aarch64.tar"
+  },
+  "machine": {
+    "url": "https://downloads.example.org/machine-macos-aarch64.raw.zst",
+    "sha256": "<actual-64-lowercase-hex-sha256>",
+    "filename": "machine-macos-aarch64.raw.zst"
+  }
+}
+```
+
+This illustrates the schema, not an available download. Each artifact needs a real HTTPS URL, its actual trusted lowercase SHA-256 and a simple filename without directory components. The `tools` archive must contain the complete native Podman distribution and standalone provider when it supplies both components. Alternatively, configure separate `podman` and `provider` artifacts. macOS/Windows also require a compatible `machine` image; Linux uses rootless local Podman.
+
+Apply the delivery configuration with `make runtime-configure`, which writes `resources/runtime.json`. Once runtime delivery and image resources are prepared, `make dev` opens the development app. Existing compatible installations are reused; the app verifies downloads and private tool files before execution. Platform delivery requirements and supported installer paths are described in [RELEASE.md](RELEASE.md).
+
+`DSH_PODMAN_BUNDLE_DIRECTORY` is optional and used by `make runtime-prepare`. It points to a complete native distribution containing `bin/podman` (`bin/podman.exe` on Windows), supporting binaries and `NOTICE.txt`, for example `/absolute/path/verified-podman-distribution`. It is not simply the path to your installed Podman executable. Blank builds only the standalone compose/Python helper.
+
+The five `DSH_RUNTIME_*` fields are mainly GitHub variables containing the full delivery JSON, rather than file paths. Use the single `DSH_RUNTIME_MANIFEST_FILE` for a local platform:
+
+| GitHub variable             | `DSH_NATIVE_TARGET` | Image platform |
+| --------------------------- | ------------------- | -------------- |
+| `DSH_RUNTIME_MACOS_ARM64`   | `darwin-aarch64`    | `linux/arm64`  |
+| `DSH_RUNTIME_MACOS_AMD64`   | `darwin-x86_64`     | `linux/amd64`  |
+| `DSH_RUNTIME_WINDOWS_AMD64` | `windows-x86_64`    | `linux/amd64`  |
+| `DSH_RUNTIME_LINUX_ARM64`   | `linux-aarch64`     | `linux/arm64`  |
+| `DSH_RUNTIME_LINUX_AMD64`   | `linux-x86_64`      | `linux/amd64`  |
+
+## Signing and native artifacts
+
+Container metadata and native updater artifacts use separate signing key pairs with different formats:
+
+| Variable                             | Required value or example                                                                                                                                                       |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DSH_CONTAINER_SIGNING_KEY_FILE`     | `/absolute/private/container-signing.pem`: PEM Ed25519 private key used to sign container metadata locally.                                                                     |
+| `DSH_CONTAINER_PUBLIC_KEY`           | Matching raw 32-byte Ed25519 public key encoded as Base64.                                                                                                                      |
+| `TAURI_SIGNING_PRIVATE_KEY`          | Private updater-key contents or an absolute path to the Tauri-generated private key file.                                                                                       |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Password protecting the Tauri key, if one was set; otherwise blank.                                                                                                             |
+| `DSH_NATIVE_PUBLIC_KEY`              | Contents of the Tauri-generated `.pub` file. This is not the container public key.                                                                                              |
+| `DSH_NATIVE_TARGET`                  | Native target from the platform table, used when collecting artifacts.                                                                                                          |
+| `DSH_NATIVE_ASSET_BASE_URL`          | Optional override, such as `https://github.com/example-org/deepseek-sandbox-desktop/releases/download/v0.1.0`. Blank uses the configured GitHub repository and desktop version. |
+
+For a signed macOS release, also configure the installed Developer ID certificate and Apple notarization credentials:
+
+```dotenv
+APPLE_SIGNING_IDENTITY="Developer ID Application: Example Company (ABCDE12345)"
+APPLE_ID=developer@example.org
+APPLE_PASSWORD="<Apple-app-specific-password>"
+APPLE_TEAM_ID=ABCDE12345
+```
+
+`APPLE_SIGNING_IDENTITY` names the installed signing certificate. `APPLE_ID` is the Apple account, `APPLE_PASSWORD` is its app-specific notarization password, and `APPLE_TEAM_ID` is the developer team identifier. The identity text must match your actual certificate.
+
+`DSH_WINDOWS_SIGN_COMMAND` is only needed on Windows. It must invoke the signing tool configured on that runner; leave it blank on macOS/Linux. Reference runner-provided signing credentials rather than placing passwords inside a public command variable.
+
+After exporting your actual local signing/configuration variables, `make build-installer` verifies resources and release prerequisites, then runs Tauri packaging. The available publication and metadata commands are described in [RELEASE.md](RELEASE.md).
+
+Signing secrets may also live in a git-ignored `.credentials` file at the repository root. Every `pnpm` script and the Tauri build load `.env` first and then `.credentials`, so values there override `.env` without exporting anything (`make build-installer` works the same). Keys use `KEY=value` lines; quote values containing spaces. Populate `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` and `TAURI_SIGNING_PRIVATE_KEY` there to build signed installers; Tauri notarizes the bundle automatically when `APPLE_ID`, `APPLE_PASSWORD` and `APPLE_TEAM_ID` are set, and staples the notarization ticket so the app runs on other machines. Keep secrets out of `.env` and version control.
+
+With `DSH_DEVELOPMENT=1` and a locally prepared development image manifest, `make build-installer` skips the signed-release prerequisites (GHCR images, update channels and platform signing inputs) and builds a local development installer with updater artifacts disabled. Such installers are unsigned unless `APPLE_SIGNING_IDENTITY` is set (in `.env` or `.credentials`), and they are not publication-ready. Unset `DSH_DEVELOPMENT` to run the full release gates.
+
+## GitHub variables and secrets
+
+Configure public release metadata as GitHub Variables. The workflow reads the five runtime JSON variables and platform-specific settings from the matching environments: `dsh-macos-arm64`, `dsh-macos-amd64`, `dsh-windows-amd64`, `dsh-linux-arm64` and `dsh-linux-amd64`. Put each runner's executable paths and connection there. Local absolute paths are not portable CI configuration.
+
+The current workflow expects these GitHub Secrets:
+
+- `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, if a password is used.
+- `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD` and `APPLE_TEAM_ID` for macOS jobs.
+- `DSH_CONTAINER_SIGNING_KEY`: the PEM private-key contents, rather than a local file path. CI creates a temporary private file for signing and removes it afterward.
+
+The workflow supplies `GITHUB_TOKEN` for GHCR and GitHub Release publication automatically. `DSH_CONTAINER_SIGNING_KEY_FILE` and `DSH_RUNTIME_MANIFEST_FILE` name local files; their corresponding CI values are supplied through secrets or delivery JSON variables. Native targets and image platforms are selected by the release matrix.
+
+Complete runtime distributions and signed installation acceptance remain outstanding in [STATUS.md](STATUS.md). Filling these fields supplies configuration; release preparation still requires real verified artifacts and the documented platform checks.

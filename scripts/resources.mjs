@@ -10,6 +10,18 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const destination = join(root, "resources/releases");
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const identifier = (text) => /^[a-z0-9][a-z0-9_-]{0,79}$/u.test(text);
+/** Compatibility range for the desktop app that consumes this manifest. */
+async function desktopCompatibility() {
+  const { version } = JSON.parse(
+    await readFile(join(root, "package.json"), "utf8"),
+  );
+  const match = /^(\d+)\.(\d+)\.(\d+)$/u.exec(version);
+  if (!match)
+    throw new Error(
+      `Unsupported desktop version for release metadata: ${version}`,
+    );
+  return `>=${version}, <${match[1]}.${Number(match[2]) + 1}.0`;
+}
 /** Execute Podman with a selected connection; never print container startup logs. */
 async function podman(args) {
   const global = process.env.DSH_PODMAN_CONNECTION
@@ -172,7 +184,7 @@ async function prepare() {
     schema: 1,
     sequence,
     version,
-    desktop: ">=0.1.0, <0.2.0",
+    desktop: await desktopCompatibility(),
     platform,
     compose: composeText,
     compose_sha256: digest(composeText),

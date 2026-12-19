@@ -4,6 +4,7 @@ dist/
 .env
 .env.*
 !.env.example
+.credentials
 resources/releases/
 resources/tools/
 test-results/
@@ -13,3 +14,5 @@ __pycache__/
 .DS_Store
 src-tauri/gen/
 src-tauri/tauri.release.conf.json
+data/
+keys/

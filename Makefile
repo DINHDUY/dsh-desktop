@@ -1,0 +1,28 @@
+PNPM ?= pnpm
+ARGS ?=
+
+.DEFAULT_GOAL := help
+
+TASKS := dev dev-ui format format-check lint typecheck check \
+	test test-ui test-podman test-native docs-check \
+	build build-ui build-native build-installer \
+	resources-prepare resources-verify runtime-prepare runtime-configure \
+	release-configure release-metadata release-native
+
+.PHONY: help install $(TASKS)
+
+help:
+	@echo "Usage: make <target> [PNPM=pnpm] [ARGS='...']"
+	@echo "Development: install dev dev-ui"
+	@echo "Checks: check format-check lint typecheck test test-ui test-podman test-native docs-check"
+	@echo "Formatting: format"
+	@echo "Builds: build build-ui build-native build-installer"
+	@echo "Resources: resources-prepare resources-verify"
+	@echo "Runtime: runtime-prepare runtime-configure"
+	@echo "Release: release-configure release-metadata release-native"
+
+install:
+	"$(PNPM)" install --frozen-lockfile $(ARGS)
+
+$(TASKS):
+	"$(PNPM)" run $(subst -,:,$@) $(ARGS)

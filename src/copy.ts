@@ -1,7 +1,7 @@
 /** Setup interface copy, owned separately from the container product's locales. */
 export const copy = {
   eyebrow: "Sandbox desktop",
-  title: "DeepSeek sandbox",
+  title: "DSH Desktop",
   subtitle: "Your sessions stay in a private sandbox volume.",
   start: "Start sandbox",
   restart: "Restart sandbox",

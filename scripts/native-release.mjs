@@ -116,16 +116,13 @@ export async function collect(
     );
   const signature = (await readFile(`${updater}.sig`, "utf8")).trim();
   await verifyArtifact(updater, signature, publicKey, version);
-  const name = `DeepSeek-sandbox-${version}-${target}${extension}`;
+  const name = `DSH-Desktop-${version}-${target}${extension}`;
   await copyFile(updater, join(destination, name));
   await copyFile(`${updater}.sig`, join(destination, `${name}.sig`));
   for (const file of paths.filter((p) => /\.(dmg|deb|rpm|msi)$/u.test(p))) {
     await copyFile(
       file,
-      join(
-        destination,
-        `DeepSeek-sandbox-${version}-${target}-${basename(file)}`,
-      ),
+      join(destination, `DSH-Desktop-${version}-${target}-${basename(file)}`),
     );
   }
   await writeFile(

@@ -80,7 +80,7 @@ if (process.argv[2] === "verify") {
         "--target",
         process.env.GITHUB_SHA,
         "--title",
-        `DeepSeek sandbox ${channel.version}`,
+        `DSH Desktop ${channel.version}`,
         "--notes",
         "Signed desktop installers and updater artifacts. Sessions remain in the dedicated Podman volume.",
         ...assets,

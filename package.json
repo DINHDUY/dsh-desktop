@@ -1,6 +1,6 @@
 {
   "name": "deepseek-sandbox-desktop",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@12.18.0",
@@ -21,16 +21,16 @@
     "build:native": "cargo build --locked -p sandbox-desktop",
     "build": "pnpm build:ui && pnpm build:native",
     "check": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && pnpm build",
-    "resources:prepare": "node --env-file-if-exists=.env scripts/resources.mjs prepare",
-    "resources:verify": "node --env-file-if-exists=.env scripts/resources.mjs verify",
-    "release:configure": "node --env-file-if-exists=.env scripts/release.mjs configure",
-    "release:metadata": "node --env-file-if-exists=.env scripts/release.mjs metadata",
-    "build:installer": "pnpm resources:verify && pnpm release:configure && tauri build --config src-tauri/tauri.release.conf.json",
+    "resources:prepare": "node --env-file-if-exists=.env --env-file-if-exists=.credentials scripts/resources.mjs prepare",
+    "resources:verify": "node --env-file-if-exists=.env --env-file-if-exists=.credentials scripts/resources.mjs verify",
+    "release:configure": "node --env-file-if-exists=.env --env-file-if-exists=.credentials scripts/release.mjs configure",
+    "release:metadata": "node --env-file-if-exists=.env --env-file-if-exists=.credentials scripts/release.mjs metadata",
+    "build:installer": "pnpm resources:verify && pnpm release:configure && node --env-file-if-exists=.env --env-file-if-exists=.credentials node_modules/@tauri-apps/cli/tauri.js build --config src-tauri/tauri.release.conf.json",
     "docs:check": "node scripts/docs.mjs",
     "test:native": "node scripts/native-smoke.mjs",
-    "runtime:prepare": "node --env-file-if-exists=.env scripts/runtime.mjs prepare",
-    "release:native": "node --env-file-if-exists=.env scripts/native-release.mjs",
-    "runtime:configure": "node --env-file-if-exists=.env scripts/runtime-config.mjs"
+    "runtime:prepare": "node --env-file-if-exists=.env --env-file-if-exists=.credentials scripts/runtime.mjs prepare",
+    "release:native": "node --env-file-if-exists=.env --env-file-if-exists=.credentials scripts/native-release.mjs",
+    "runtime:configure": "node --env-file-if-exists=.env --env-file-if-exists=.credentials scripts/runtime-config.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "2.12.4"
