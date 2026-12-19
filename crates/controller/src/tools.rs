@@ -146,7 +146,11 @@ pub fn install(
             output.sync_all().map_err(Error::io)?;
         }
     }
+    #[cfg(unix)]
     let bundle = verify(temporary.path())?;
+    // On non-_unix targets the verification result has no further use.
+    #[cfg(not(unix))]
+    verify(temporary.path())?;
     #[cfg(unix)]
     for (name, file) in &bundle.files {
         use std::os::unix::fs::PermissionsExt;
