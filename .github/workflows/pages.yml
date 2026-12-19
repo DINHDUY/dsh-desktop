@@ -1,0 +1,61 @@
+name: Deploy the Pages site
+on:
+  push:
+    branches: [main]
+    paths:
+      - native-channel.json
+      - .github/workflows/pages.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Assemble the site
+        run: |
+          mkdir site
+          # The update channel is the payload installed clients consume.
+          cp native-channel.json site/native-channel.json
+          cat > site/index.html <<'HTML'
+          <!doctype html>
+          <html lang="en">
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width, initial-scale=1" />
+              <meta name="robots" content="noindex" />
+              <title>DSH Desktop</title>
+              <style>
+                body { font-family: system-ui, sans-serif; max-width: 40rem; margin: 4rem auto; padding: 0 1rem; color: #1a1a1a; }
+                a { color: #0b5cad; }
+                code { background: #f2f2f2; padding: 0.1rem 0.3rem; border-radius: 4px; }
+              </style>
+            </head>
+            <body>
+              <h1>DSH Desktop</h1>
+              <p>Desktop application for the isolated DeepSeek Harness Podman sandbox.</p>
+              <ul>
+                <li><a href="https://github.com/DINHDUY/dsh-desktop">Source repository</a></li>
+                <li><a href="https://github.com/DINHDUY/dsh-desktop/releases">Releases</a></li>
+                <li><a href="native-channel.json">Native update channel</a> (<code>native-channel.json</code>)</li>
+              </ul>
+            </body>
+          </html>
+          HTML
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
