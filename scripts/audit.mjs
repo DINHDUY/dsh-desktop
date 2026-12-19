@@ -25,6 +25,9 @@ for (const entry of policy)
 execFileSync("pnpm", ["audit", "--audit-level", "low"], {
   cwd: root,
   stdio: "inherit",
+  // On Windows pnpm resolves to a .cmd shim, which execFile cannot start
+  // without a shell.
+  shell: process.platform === "win32",
 });
 
 // 2. Rust: cargo audit against Cargo.lock. Vulnerabilities always fail;

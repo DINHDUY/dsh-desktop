@@ -48,6 +48,10 @@ This plan closes the findings from the [December 18, 2026 security review](SECUR
 
 Track, but do not bundle with the governance work: clean-machine installation and restart-required network-policy acceptance on Windows x64/x86 and Linux, plus adversarial network testing. This is the path to describing the release as generally supported rather than macOS-arm64-evidenced. It needs separate runners and credentials; record progress in `docs/STATUS.md`, not in memory.
 
+## Execution record (2026-12-20)
+
+Increments 1–3 were implemented and pushed; see the follow-up status section of [STATUS.md](STATUS.md) for the executed checks and the remote-governance state, including the manual items that remain (Apple app-password rotation, updater-key reissue at the next signed release, private vulnerability-reporting confirmation, and the validity-check/non-provider-pattern toggles).
+
 ## Final gate
 
 Run `pnpm check`, `pnpm test:podman`, `pnpm test:native`, and `pnpm run audit` after increments 1–3 and refresh `docs/STATUS.md` with executed evidence per platform. Never convert a skipped or platform-missing check into a passing result. Already-disclosed identifiers, notarization ids, and the old updater public key remain treated as disclosed; no further history rewrite is planned unless a new leak is found.
