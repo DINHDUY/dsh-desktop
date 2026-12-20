@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { verifyArtifact } from "./native-release.mjs";
+import { recordIdentity, verifyArtifact } from "./native-release.mjs";
 
 const channel = JSON.parse(await readFile("dist/native-channel.json", "utf8"));
 const repository = `${process.env.DSH_GITHUB_OWNER}/${process.env.DSH_GITHUB_REPOSITORY}`;
@@ -66,9 +66,26 @@ if (process.argv[2] === "verify") {
     await rm(temporary, { recursive: true, force: true });
   }
 } else {
-  const assets = (await readdir("release-native"))
-    .filter((name) => !name.endsWith(".json"))
-    .map((name) => join("release-native", name));
+  // Publication is impossible unless every target has a candidate record tied to
+  // this release's descriptor identity, commit and version, and its bytes plus
+  // updater signature still verify. A skipped, cancelled or stale matrix result
+  // shows up here as a missing or conflicting record. Recorded distribution
+  // files are the only assets that reach the public release.
+  // unexpected in the collected directory can ship.
+  const records = await recordIdentity("release-native", {
+    descriptorSha256: process.env.DSH_DESCRIPTOR_SHA256,
+    commit: process.env.DSH_DESKTOP_COMMIT,
+    version: channel.version,
+  });
+  const recorded = new Set(
+    records.flatMap((record) => record.files.map((entry) => entry.file)),
+  );
+  for (const name of await readdir("release-native"))
+    if (!name.endsWith(".json") && !recorded.has(name))
+      throw new Error(
+        `Uncollected file cannot be published: ${name} is not part of any candidate record`,
+      );
+  const assets = [...recorded].map((name) => join("release-native", name));
   await new Promise((resolvePromise, reject) => {
     const child = spawn(
       "gh",

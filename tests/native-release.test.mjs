@@ -1,11 +1,15 @@
 import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
-import { verifyArtifact } from "../scripts/native-release.mjs";
+import {
+  collect,
+  recordIdentity,
+  verifyArtifact,
+} from "../scripts/native-release.mjs";
 
 it("native publication verifies artifact bytes, signed comments and the announced version", async () => {
   const root = await mkdtemp(join(tmpdir(), "dsh-native-signature-"));
@@ -95,6 +99,99 @@ it("the pinned Tauri signer produces version-bound signatures accepted by the pu
       "0.1.0",
     );
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("collect binds every distributed file into a descriptor-identity candidate record", async () => {
+  const root = await mkdtemp(join(tmpdir(), "dsh-native-collect-"));
+  const env = { ...process.env };
+  for (const name of [
+    "TAURI_SIGNING_PRIVATE_KEY",
+    "TAURI_SIGNING_PRIVATE_KEY_PATH",
+    "TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
+  ])
+    delete env[name];
+  const run = async (args) => {
+    try {
+      await promisify(execFile)(
+        process.execPath,
+        ["node_modules/@tauri-apps/cli/tauri.js", "signer", ...args],
+        { env, timeout: 20000 },
+      );
+    } catch {
+      throw new Error("Pinned Tauri signer failed for the isolated fixture");
+    }
+  };
+  const savedKey = process.env.DSH_NATIVE_PUBLIC_KEY;
+  try {
+    const key = join(root, "key");
+    const bundle = join(root, "bundle", "macos");
+    await mkdir(bundle, { recursive: true });
+    const artifact = join(bundle, "DSH Desktop.app.tar.gz");
+    await writeFile(artifact, "candidate updater fixture");
+    await writeFile(
+      join(bundle, "DSH Desktop.dmg"),
+      "candidate installer fixture",
+    );
+    await run(["generate", "--ci", "-w", key]);
+    await run([
+      "sign",
+      "-f",
+      key,
+      "-p",
+      "",
+      "--app-version",
+      "0.1.0",
+      artifact,
+    ]);
+    const destination = join(root, "release-native");
+    await collect(
+      bundle,
+      destination,
+      "darwin-aarch64",
+      (await readFile(`${key}.pub`, "utf8")).trim(),
+      "0.1.0",
+      { commit: "c".repeat(40), descriptorSha256: "a".repeat(64) },
+    );
+    const record = JSON.parse(
+      await readFile(join(destination, "darwin-aarch64.json"), "utf8"),
+    );
+    expect(record.commit).toBe("c".repeat(40));
+    expect(record.descriptor_sha256).toBe("a".repeat(64));
+    expect(record.files.map((entry) => entry.kind).sort()).toEqual([
+      "installer",
+      "signature",
+      "updater",
+    ]);
+    process.env.DSH_NATIVE_PUBLIC_KEY = (
+      await readFile(`${key}.pub`, "utf8")
+    ).trim();
+    const records = await recordIdentity(
+      destination,
+      {
+        descriptorSha256: "a".repeat(64),
+        commit: "c".repeat(40),
+        version: "0.1.0",
+      },
+      ["darwin-aarch64"],
+    );
+    expect(records).toHaveLength(1);
+    // A record collected without the release identity cannot gate publication.
+    await expect(
+      recordIdentity(
+        destination,
+        {
+          descriptorSha256: "b".repeat(64),
+          commit: "c".repeat(40),
+          version: "0.1.0",
+        },
+        ["darwin-aarch64"],
+      ),
+    ).rejects.toThrow("Stale or conflicting candidate record");
+  } finally {
+    if (savedKey === undefined) delete process.env.DSH_NATIVE_PUBLIC_KEY;
+    else process.env.DSH_NATIVE_PUBLIC_KEY = savedKey;
     await rm(root, { recursive: true, force: true });
   }
 });

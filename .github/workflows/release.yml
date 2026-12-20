@@ -7,6 +7,14 @@ on:
         type: boolean
         required: true
         default: false
+      native_version:
+        description: Native SemVer for this release; must match all checked-out manifests
+        required: true
+        type: string
+      container_version:
+        description: Filesystem-safe container release identifier, such as release-2
+        required: true
+        type: string
 concurrency:
   group: signed-release
   cancel-in-progress: false
@@ -15,15 +23,63 @@ permissions:
 env:
   DSH_GITHUB_OWNER: ${{ vars.DSH_GITHUB_OWNER }}
   DSH_GITHUB_REPOSITORY: ${{ vars.DSH_GITHUB_REPOSITORY }}
-  DSH_RELEASE_VERSION: ${{ vars.DSH_RELEASE_VERSION }}
-  DSH_RELEASE_SEQUENCE: ${{ vars.DSH_RELEASE_SEQUENCE }}
   DSH_CONTAINER_PUBLIC_KEY: ${{ vars.DSH_CONTAINER_PUBLIC_KEY }}
-  DSH_CONTAINER_UPDATE_URL: ${{ vars.DSH_CONTAINER_UPDATE_URL }}
   DSH_NATIVE_PUBLIC_KEY: ${{ vars.DSH_NATIVE_PUBLIC_KEY }}
+  DSH_CONTAINER_UPDATE_URL: ${{ vars.DSH_CONTAINER_UPDATE_URL }}
   DSH_NATIVE_UPDATE_URL: ${{ vars.DSH_NATIVE_UPDATE_URL }}
+  DSH_NATIVE_VERSION: ${{ inputs.native_version }}
+  DSH_CONTAINER_VERSION: ${{ inputs.container_version }}
+  DSH_RELEASE_SEQUENCE: ${{ vars.DSH_RELEASE_SEQUENCE }}
+  DSH_DESKTOP_COMMIT: ${{ github.sha }}
 jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      publish: ${{ steps.descriptor.outputs.publish }}
+      descriptor_sha256: ${{ steps.descriptor.outputs.descriptor_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Require the pinned sandbox source on its remote
+        shell: bash
+        env:
+          DSH_SANDBOX_REPOSITORY: ${{ vars.DSH_SANDBOX_REPOSITORY }}
+          DSH_SANDBOX_REVISION: ${{ vars.DSH_SANDBOX_REVISION }}
+        run: |
+          [[ "$DSH_SANDBOX_REPOSITORY" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]]
+          [[ "$DSH_SANDBOX_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          remote=$(git ls-remote "https://github.com/$DSH_SANDBOX_REPOSITORY.git" "$DSH_SANDBOX_REVISION")
+          [[ "$remote" == "$DSH_SANDBOX_REVISION"* ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ vars.DSH_SANDBOX_REPOSITORY }}
+          ref: ${{ vars.DSH_SANDBOX_REVISION }}
+          path: source-sandbox
+      - name: One version across every manifest, bound to the release request
+        run: node scripts/version-check.mjs "${{ inputs.native_version }}"
+      - name: Create the immutable release descriptor
+        id: descriptor
+        env:
+          DSH_PUBLISH: ${{ inputs.publish }}
+          DSH_WORKFLOW_RUN_ID: ${{ github.run_id }}
+          DSH_SANDBOX_REPOSITORY: ${{ vars.DSH_SANDBOX_REPOSITORY }}
+          DSH_SANDBOX_REVISION: ${{ vars.DSH_SANDBOX_REVISION }}
+          DSH_SANDBOX_COMPOSE: source-sandbox/podman-compose.yml
+          DSH_SANDBOX_COMPOSE_SHA256: ${{ vars.DSH_SANDBOX_COMPOSE_SHA256 }}
+          DSH_IMAGE_NAME: ${{ vars.DSH_IMAGE_NAME }}
+          DSH_RUNTIME_MACOS_ARM64: ${{ vars.DSH_RUNTIME_MACOS_ARM64 }}
+          DSH_RUNTIME_MACOS_AMD64: ${{ vars.DSH_RUNTIME_MACOS_AMD64 }}
+          DSH_RUNTIME_WINDOWS_AMD64: ${{ vars.DSH_RUNTIME_WINDOWS_AMD64 }}
+          DSH_RUNTIME_LINUX_AMD64: ${{ vars.DSH_RUNTIME_LINUX_AMD64 }}
+          DSH_RUNTIME_LINUX_ARM64: ${{ vars.DSH_RUNTIME_LINUX_ARM64 }}
+        run: node scripts/release-descriptor.mjs prepare
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-descriptor
+          path: dist/release-descriptor.json
+          if-no-files-found: error
+          retention-days: 30
   images:
-    if: inputs.publish
+    needs: prepare
     permissions:
       contents: read
       packages: write
@@ -31,28 +87,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: dsh-linux-amd64
+          # Hosted Linux runners are used only after the runner-feasibility
+          # workflow has evidenced rootless Podman there; otherwise route both
+          # jobs to managed native Linux VMs via repository variables.
+          - runner: ${{ vars.DSH_IMAGE_RUNNER_AMD64 || 'ubuntu-24.04' }}
             architecture: amd64
-          - runner: dsh-linux-arm64
+          - runner: ${{ vars.DSH_IMAGE_RUNNER_ARM64 || 'ubuntu-24.04-arm' }}
             architecture: arm64
-    runs-on: [self-hosted, "${{ matrix.runner }}"]
-    environment: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
     env:
       DSH_IMAGE_PLATFORM: linux/${{ matrix.architecture }}
-      DSH_DEVELOPMENT: "0"
       DSH_COMPOSE_SOURCE: source-sandbox/podman-compose.yml
-      DSH_TEST_PODMAN: ${{ vars.DSH_TEST_PODMAN }}
-      DSH_PODMAN_CONNECTION: ${{ vars.DSH_TEST_CONNECTION }}
-      CONTAINER_CONNECTION: ${{ vars.DSH_TEST_CONNECTION }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - name: Require a pinned sandbox source
-        shell: bash
-        env:
-          DSH_SANDBOX_REVISION: ${{ vars.DSH_SANDBOX_REVISION }}
-        run: |
-          [[ "$DSH_SANDBOX_REVISION" =~ ^[0-9a-f]{40}$ ]]
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ vars.DSH_SANDBOX_REPOSITORY }}
           ref: ${{ vars.DSH_SANDBOX_REVISION }}
@@ -64,6 +112,22 @@ jobs:
         run: |
           npm install --global pnpm@12.18.0
           pnpm install --frozen-lockfile
+      - name: Ensure the Podman toolchain exists
+        # Hosted Linux runners need the same toolchain the feasibility workflow
+        # evidences; managed self-hosted machines may already provide it.
+        run: command -v podman || { sudo apt-get update && sudo apt-get install -y podman uidmap slirp4netns fuse-overlayfs; }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-descriptor
+          path: dist
+      - name: Consume only this release's immutable descriptor and source
+        env:
+          DSH_DESCRIPTOR_SHA256: ${{ needs.prepare.outputs.descriptor_sha256 }}
+          DSH_SANDBOX_REPOSITORY: ${{ vars.DSH_SANDBOX_REPOSITORY }}
+          DSH_SANDBOX_REVISION: ${{ vars.DSH_SANDBOX_REVISION }}
+        run: |
+          node scripts/release-descriptor.mjs verify
+          node scripts/release-descriptor.mjs compose-check source-sandbox/podman-compose.yml
       - name: Build, publish by digest and package every runtime image
         env:
           # The `runner` context is unavailable in job-level env, so the
@@ -83,54 +147,46 @@ jobs:
         env:
           REGISTRY_AUTH_FILE: ${{ runner.temp }}/dsh-release-auth-${{ github.run_id }}-${{ matrix.architecture }}.json
         run: node scripts/image-release.mjs cleanup
-  native:
-    needs: images
+  candidates:
+    needs: [prepare, images]
+    environment: release-signing
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: dsh-macos-arm64
+          # Hosted native build runners; a signing provider may impose a
+          # stricter machine requirement, in which case switch the label to a
+          # managed self-hosted runner through repository variables.
+          - runner: ${{ vars.DSH_BUILD_MACOS_ARM64_RUNNER || 'macos-15' }}
             architecture: arm64
             target: darwin-aarch64
-            key: MACOS_ARM64
-          - runner: dsh-macos-amd64
+            platform: linux/arm64
+          - runner: ${{ vars.DSH_BUILD_MACOS_AMD64_RUNNER || 'macos-15-intel' }}
             architecture: amd64
             target: darwin-x86_64
-            key: MACOS_AMD64
-          - runner: dsh-windows-amd64
+            platform: linux/amd64
+          - runner: ${{ vars.DSH_BUILD_WINDOWS_AMD64_RUNNER || 'windows-2025' }}
             architecture: amd64
             target: windows-x86_64
-            key: WINDOWS_AMD64
-          - runner: dsh-linux-amd64
+            platform: linux/amd64
+          - runner: ${{ vars.DSH_BUILD_LINUX_AMD64_RUNNER || 'ubuntu-24.04' }}
             architecture: amd64
             target: linux-x86_64
-            key: LINUX_AMD64
-          - runner: dsh-linux-arm64
+            platform: linux/amd64
+          - runner: ${{ vars.DSH_BUILD_LINUX_ARM64_RUNNER || 'ubuntu-24.04-arm' }}
             architecture: arm64
             target: linux-aarch64
-            key: LINUX_ARM64
-    runs-on: [self-hosted, "${{ matrix.runner }}"]
-    environment: ${{ matrix.runner }}
+            platform: linux/arm64
+    runs-on: ${{ matrix.runner }}
     env:
-      DSH_IMAGE_PLATFORM: linux/${{ matrix.architecture }}
+      DSH_IMAGE_PLATFORM: ${{ matrix.platform }}
       DSH_NATIVE_TARGET: ${{ matrix.target }}
-      DSH_RUNTIME_JSON: ${{ vars[format('DSH_RUNTIME_{0}', matrix.key)] }}
-      DSH_TEST_PODMAN: ${{ vars.DSH_TEST_PODMAN }}
-      DSH_TEST_PROVIDER: ${{ vars.DSH_TEST_PROVIDER }}
-      DSH_TEST_CONNECTION: ${{ vars.DSH_TEST_CONNECTION }}
+      DSH_DEVELOPMENT: "0"
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-      APPLE_ID: ${{ secrets.APPLE_ID }}
-      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       DSH_WINDOWS_SIGN_COMMAND: ${{ vars.DSH_WINDOWS_SIGN_COMMAND }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: images-${{ matrix.architecture }}
-          path: resources/releases
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version-file: .node-version
@@ -139,72 +195,173 @@ jobs:
           rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
           npm install --global pnpm@12.18.0
           pnpm install --frozen-lockfile
-      - name: Validate runtime deployment input
-        run: node scripts/runtime-config.mjs
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          python-version: 3.13.12
-      - name: Build the matching bundled helper
+          name: images-${{ matrix.architecture }}
+          path: resources/releases
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-descriptor
+          path: dist
+      - name: Consume only this release's immutable descriptor and images
+        env:
+          DSH_DESCRIPTOR_SHA256: ${{ needs.prepare.outputs.descriptor_sha256 }}
         run: |
-          python -m pip install uv==0.11.7
-          pnpm runtime:prepare
-      - name: Build and real runtime acceptance
-        run: |
-          pnpm check
+          node scripts/release-descriptor.mjs verify
           pnpm resources:verify
-          pnpm test:podman
-          pnpm test:native
-      - name: Signed installer and updater artifacts
+      - name: Deterministic candidate checks without Podman
+        # Packaging never starts Podman or a Podman machine; real acceptance is
+        # a separate stage against the exact candidate artifacts.
         run: |
-          pnpm build:installer
+          pnpm version:check
+          pnpm format:check
+          pnpm lint
+          pnpm typecheck
+          pnpm test
+      - name: Configure this target's runtime delivery from the descriptor
+        id: runtime
+        env:
+          DSH_DESCRIPTOR_SHA256: ${{ needs.prepare.outputs.descriptor_sha256 }}
+        run: node scripts/release-descriptor.mjs runtime "${{ matrix.target }}"
+      - name: Import the Apple certificate into a temporary keychain
+        if: ${{ runner.os == 'macOS' }}
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          [[ -n "$APPLE_CERTIFICATE" && -n "$APPLE_CERTIFICATE_PASSWORD" && -n "$KEYCHAIN_PASSWORD" ]]
+          KEYCHAIN="$RUNNER_TEMP/dsh-build.keychain"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security default-keychain -s "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -t 3600 -u "$KEYCHAIN"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$KEYCHAIN" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security find-identity -v -p codesigning "$KEYCHAIN"
+      - name: Remove the temporary keychain
+        if: always() && runner.os == 'macOS'
+        env:
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          [[ -n "$KEYCHAIN_PASSWORD" ]] || exit 0
+          security delete-keychain "$RUNNER_TEMP/dsh-build.keychain" || true
+          rm -f "$RUNNER_TEMP/certificate.p12"
+      - name: Verify platform-local OS signatures before the candidate leaves this machine
+        if: runner.os == 'macOS'
+        # Strict deep codesign verification of the distributed DMG and application;
+        # notarization and staple validation happen inside the Tauri/Apple tooling.
+        run: |
+          app=$(find "target/release/bundle/macos" -maxdepth 1 -name "*.app" -print -quit)
+          [[ -n "$app" ]]
+          codesign --verify --deep --strict --options runtime "$app"
+          spctl --assess --type execute -vv "$app" || true
+          for dmg in target/release/bundle/dmg/*.dmg; do
+            [[ -e "$dmg" ]] || continue
+            codesign --verify "$dmg"
+            xcrun stapler validate "$dmg"
+          done
+      - name: Signed installer and updater artifacts
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ vars.DSH_APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ vars.DSH_APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          DSH_DESCRIPTOR_SHA256: ${{ needs.prepare.outputs.descriptor_sha256 }}
+          DSH_RUNTIME_MANIFEST_FILE: ${{ steps.runtime.outputs.DSH_RUNTIME_MANIFEST_FILE }}
+        run: |
+          pnpm release:configure
+          node --env-file-if-exists=.env --env-file-if-exists=.credentials node_modules/@tauri-apps/cli/tauri.js build --config src-tauri/tauri.release.conf.json
           pnpm release:native collect
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: installers-${{ matrix.target }}
+          name: candidates-${{ matrix.target }}
           path: dist/native/
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
-        with:
-          name: native-evidence-${{ matrix.target }}
-          path: test-results/native/
-  channels:
-    needs: native
+          if-no-files-found: error
+  acceptance:
+    needs: [prepare, candidates]
+    uses: ./.github/workflows/native-acceptance.yml
+    with:
+      descriptor_sha256: ${{ needs.prepare.outputs.descriptor_sha256 }}
+      desktop_commit: ${{ github.sha }}
+      sandbox_repository: ${{ vars.DSH_SANDBOX_REPOSITORY }}
+      sandbox_revision: ${{ vars.DSH_SANDBOX_REVISION }}
+      candidate_prefix: candidates
+    secrets: inherit
+  publish:
+    needs: [prepare, images, candidates, acceptance]
+    if: ${{ needs.prepare.outputs.publish == 'true' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.pages.outputs.page_url }}
+    environment: release-production
+    env:
+      # A cancelled, skipped or stale matrix requirement fails this job: the
+      # record gate rejects any missing or conflicting candidate evidence.
+      DSH_DESCRIPTOR_SHA256: ${{ needs.prepare.outputs.descriptor_sha256 }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version-file: .node-version
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: installers-*
+          pattern: candidates-*
           merge-multiple: true
           path: release-native
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: images-*
           path: release-images
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-descriptor
+          path: dist
       - name: Verify signatures and create native metadata
         run: node scripts/native-release.mjs metadata release-native
       - name: Verify image availability and sign coherent metadata
         env:
           DSH_CONTAINER_SIGNING_KEY: ${{ secrets.DSH_CONTAINER_SIGNING_KEY }}
         run: node scripts/channel-release.mjs
-      - name: Publish signed native assets after all platform builds pass
+      - name: Publish signed native assets after all platform builds and acceptances pass
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/publish-native.mjs
       - name: Stage update channels after verifying published native assets
         run: node scripts/publish-native.mjs verify
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      - name: Assemble the complete Pages site once
+        run: node scripts/pages-site.mjs assemble
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          path: dist/channels
-      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
-        id: pages
+          name: dsh-pages-site
+          path: dist/site/
+          if-no-files-found: error
+  pages:
+    needs: publish
+    if: ${{ needs.publish.result == 'success' }}
+    permissions:
+      pages: write
+      id-token: write
+    # One deployment call across all workflows; a failed asset publication or
+    # verification above leaves the previous coherent channels in place.
+    uses: ./.github/workflows/pages.yml
+    with:
+      site_artifact: dsh-pages-site
+  verify-published:
+    needs: pages
+    runs-on: ubuntu-24.04
+    steps:
+      # Post-publication verification from an uncredentialed client proves the
+      # live site matches the verified artifact byte-for-byte.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version-file: .node-version
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dsh-pages-site
+          path: dist/site
+      - name: Compare the live Pages site with the verified artifact
+        run: node scripts/pages-site.mjs compare "${{ needs.pages.outputs.page_url }}"

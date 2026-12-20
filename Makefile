@@ -3,7 +3,7 @@ ARGS ?=
 
 .DEFAULT_GOAL := help
 
-TASKS := dev dev-ui format format-check lint typecheck check \
+TASKS := dev dev-ui format format-check lint typecheck version-check check \
 	test test-ui test-podman test-native docs-check audit \
 	build build-ui build-native build-installer \
 	resources-prepare resources-verify runtime-prepare runtime-configure \
@@ -14,7 +14,7 @@ TASKS := dev dev-ui format format-check lint typecheck check \
 help:
 	@echo "Usage: make <target> [PNPM=pnpm] [ARGS='...']"
 	@echo "Development: install dev dev-ui"
-	@echo "Checks: check format-check lint typecheck test test-ui test-podman test-native docs-check audit"
+	@echo "Checks: check format-check lint typecheck version-check test test-ui test-podman test-native docs-check audit"
 	@echo "Formatting: format"
 	@echo "Builds: build build-ui build-native build-installer"
 	@echo "Resources: resources-prepare resources-verify"

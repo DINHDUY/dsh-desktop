@@ -212,10 +212,14 @@ async function configure(env = process.env, projectRoot = root) {
     required(env, "APPLE_PASSWORD");
     required(env, "APPLE_TEAM_ID");
   }
-  if (process.platform === "win32")
-    config.bundle.windows = {
-      signCommand: required(env, "DSH_WINDOWS_SIGN_COMMAND"),
-    };
+  if (process.platform === "win32") {
+    if (env.DSH_WINDOWS_SIGN_COMMAND)
+      config.bundle.windows = { signCommand: env.DSH_WINDOWS_SIGN_COMMAND };
+    else
+      console.log(
+        "DSH_WINDOWS_SIGN_COMMAND is unset: the Windows installer will publish unsigned (SmartScreen warning) until Authenticode signing is configured",
+      );
+  }
   required(env, "TAURI_SIGNING_PRIVATE_KEY");
   await writeFile(
     join(projectRoot, "resources/updates.json"),

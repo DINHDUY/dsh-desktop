@@ -112,7 +112,7 @@ async function prepare() {
   const compose = YAML.parse(composeText);
   const development = process.env.DSH_DEVELOPMENT === "1";
   const version =
-    process.env.DSH_RELEASE_VERSION || (development ? "development" : "");
+    process.env.DSH_CONTAINER_VERSION || (development ? "development" : "");
   const sequence = Number(
     process.env.DSH_RELEASE_SEQUENCE || (development ? "1" : "0"),
   );

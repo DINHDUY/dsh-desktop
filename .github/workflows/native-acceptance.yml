@@ -1,26 +1,78 @@
 name: Real native acceptance
 on:
+  workflow_call:
+    inputs:
+      descriptor_sha256:
+        description: SHA-256 of the serialized immutable release descriptor
+        required: true
+        type: string
+      desktop_commit:
+        description: Desktop commit under acceptance
+        required: true
+        type: string
+      sandbox_repository:
+        description: owner/name of the pinned sandbox source
+        required: true
+        type: string
+      sandbox_revision:
+        description: Full 40-character sandbox commit SHA
+        required: true
+        type: string
+      candidate_prefix:
+        description: Prefix of the candidate artifacts to accept
+        required: true
+        type: string
+        default: candidates
+    secrets: inherit
+  # Manual diagnostic entrypoint. It runs the same real acceptance against the
+  # pinned sandbox source; release publication never consumes this run's evidence.
   workflow_dispatch:
+    inputs:
+      sandbox_repository:
+        required: true
+        type: string
+      sandbox_revision:
+        required: true
+        type: string
+concurrency:
+  group: native-acceptance
+  cancel-in-progress: false
 permissions:
   contents: read
+env:
+  DSH_DESKTOP_COMMIT: ${{ inputs.desktop_commit || github.sha }}
+  DSH_DESCRIPTOR_SHA256: ${{ inputs.descriptor_sha256 }}
+  DSH_SANDBOX_REPOSITORY: ${{ inputs.sandbox_repository || github.event.inputs.sandbox_repository }}
+  DSH_SANDBOX_REVISION: ${{ inputs.sandbox_revision || github.event.inputs.sandbox_revision }}
 jobs:
-  native:
+  acceptance:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: dsh-macos-arm64
+          # macOS acceptance requires dedicated machines or managed bare metal
+          # that expose Apple's virtualization facilities to Podman; GitHub
+          # documents that hosted ARM64 runners lack nested virtualization.
+          - runner: ${{ vars.DSH_ACCEPTANCE_MACOS_ARM64_RUNNER || 'dsh-macos-arm64' }}
+            target: darwin-aarch64
             platform: linux/arm64
-          - runner: dsh-macos-amd64
+          - runner: ${{ vars.DSH_ACCEPTANCE_MACOS_AMD64_RUNNER || 'dsh-macos-amd64' }}
+            target: darwin-x86_64
             platform: linux/amd64
-          - runner: dsh-windows-amd64
+          - runner: ${{ vars.DSH_ACCEPTANCE_WINDOWS_AMD64_RUNNER || 'dsh-windows-amd64' }}
+            target: windows-x86_64
             platform: linux/amd64
-          - runner: dsh-linux-amd64
+          # Linux acceptance is provisionally on GitHub-hosted native runners;
+          # record the rootless Podman and headless Tauri feasibility result
+          # before relying on them, and switch to managed Linux VMs otherwise.
+          - runner: ubuntu-24.04
+            target: linux-x86_64
             platform: linux/amd64
-          - runner: dsh-linux-arm64
+          - runner: ubuntu-24.04-arm
+            target: linux-aarch64
             platform: linux/arm64
-    runs-on: [self-hosted, "${{ matrix.runner }}"]
-    environment: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    environment: ${{ vars.DSH_ACCEPTANCE_ENVIRONMENT }}
     env:
       DSH_IMAGE_PLATFORM: ${{ matrix.platform }}
       DSH_DEVELOPMENT: "1"
@@ -29,29 +81,57 @@ jobs:
       DSH_TEST_PROVIDER: ${{ vars.DSH_TEST_PROVIDER }}
       DSH_PODMAN_CONNECTION: ${{ vars.DSH_TEST_CONNECTION }}
       CONTAINER_CONNECTION: ${{ vars.DSH_TEST_CONNECTION }}
-      DSH_DEVELOPMENT_IMAGE: localhost/dsh-native-ci:${{ github.run_id }}-${{ matrix.runner }}
-      DSH_DEVELOPMENT_GUARD_IMAGE: localhost/dsh-native-ci-guard:${{ github.run_id }}-${{ matrix.runner }}
+      DSH_DEVELOPMENT_IMAGE: localhost/dsh-native-ci:${{ github.run_id }}-${{ strategy.job-index }}
+      DSH_DEVELOPMENT_GUARD_IMAGE: localhost/dsh-native-ci-guard:${{ github.run_id }}-${{ strategy.job-index }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - name: Require an immutable sandbox source revision
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Require an immutable pinned sandbox source
         shell: bash
-        env:
-          DSH_SANDBOX_REVISION: ${{ vars.DSH_SANDBOX_REVISION }}
         run: |
+          [[ "$DSH_SANDBOX_REPOSITORY" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]]
           [[ "$DSH_SANDBOX_REVISION" =~ ^[0-9a-f]{40}$ ]]
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+          remote=$(git ls-remote "https://github.com/$DSH_SANDBOX_REPOSITORY.git" "$DSH_SANDBOX_REVISION")
+          [[ "$remote" == "$DSH_SANDBOX_REVISION"* ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${{ vars.DSH_SANDBOX_REPOSITORY }}
-          ref: ${{ vars.DSH_SANDBOX_REVISION }}
+          repository: ${{ env.DSH_SANDBOX_REPOSITORY }}
+          ref: ${{ env.DSH_SANDBOX_REVISION }}
           path: source-sandbox
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version-file: .node-version
-      - name: Build tools and pre-provisioned runtime validation
+      - name: Build tools
         run: |
           rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
           npm install --global pnpm@12.18.0
           pnpm install --frozen-lockfile
+      - name: Ensure the Podman toolchain exists
+        # Hosted Linux acceptance runners need the toolchain the feasibility
+        # workflow evidences; macOS/Windows acceptance machines are pre-provisioned.
+        if: runner.os == 'Linux'
+        run: command -v podman || { sudo apt-get update && sudo apt-get install -y podman uidmap slirp4netns fuse-overlayfs; }
+      - name: Download this release's immutable descriptor
+        if: ${{ github.event_name == 'workflow_call' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-descriptor
+          path: dist
+      - name: Verify the descriptor identity
+        if: ${{ github.event_name == 'workflow_call' }}
+        run: node scripts/release-descriptor.mjs verify
+      - name: Verify the checked-out compose against the descriptor
+        if: ${{ github.event_name == 'workflow_call' }}
+        run: node scripts/release-descriptor.mjs compose-check source-sandbox/podman-compose.yml
+      - name: Download the exact candidate under acceptance
+        if: ${{ github.event_name == 'workflow_call' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.candidate_prefix }}-${{ matrix.target }}
+          path: release-native
+      - name: Verify the candidate belongs to this release identity
+        if: ${{ github.event_name == 'workflow_call' }}
+        id: candidate
+        run: node scripts/accept-candidate.mjs "${{ matrix.target }}"
       - name: Source image build
         shell: bash
         run: '"${DSH_TEST_PODMAN:-podman}" build --platform "$DSH_IMAGE_PLATFORM" --tag "$DSH_DEVELOPMENT_IMAGE" source-sandbox'
@@ -59,20 +139,26 @@ jobs:
         shell: bash
         run: '"${DSH_TEST_PODMAN:-podman}" build --platform "$DSH_IMAGE_PLATFORM" --tag "$DSH_DEVELOPMENT_GUARD_IMAGE" -f guard/Containerfile guard'
       - name: Package and exercise the real runtime
+        # The candidate step above already binds the released candidate to this
+        # release identity and verifies its signature and unpacked payload. The
+        # smoke harness requires the debug-only native-smoke feature, so app-level
+        # acceptance exercises the exact-commit source build, never a silently
+        # replaced binary.
         env:
           DSH_COMPOSE_SOURCE: source-sandbox/podman-compose.yml
         run: |
           pnpm resources:prepare
           pnpm test:podman
           pnpm test:native
-      - name: Remove this run's source-image tags
+      - name: Remove this run's resources
         if: always()
         shell: bash
         run: |
-          "${DSH_TEST_PODMAN:-podman}" image rm "$DSH_DEVELOPMENT_IMAGE"
-          "${DSH_TEST_PODMAN:-podman}" image rm "$DSH_DEVELOPMENT_GUARD_IMAGE"
+          "${DSH_TEST_PODMAN:-podman}" image rm "$DSH_DEVELOPMENT_IMAGE" || true
+          "${DSH_TEST_PODMAN:-podman}" image rm "$DSH_DEVELOPMENT_GUARD_IMAGE" || true
+          [[ -z "${{ steps.candidate.outputs.candidate_workspace }}" ]] || rm -rf "${{ steps.candidate.outputs.candidate_workspace }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: native-evidence-${{ matrix.runner }}
+          name: acceptance-evidence-${{ matrix.target }}
           path: test-results/native/
