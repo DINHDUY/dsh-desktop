@@ -5,9 +5,9 @@ compile_error!("native-smoke requires debug assertions and cannot enter optimize
 mod smoke;
 use sandbox_controller::{
     auth,
-    compose::{AllowedHost, NetworkPolicy},
+    compose::{AllowedEndpoint, NetworkPolicy},
     error::{Error, Result},
-    lifecycle::{Controller, Phase, Status},
+    lifecycle::{self, Controller, Phase, Status},
     runtime::Delivery,
     storage::Store,
     updates::UpdateConfig,
@@ -17,10 +17,28 @@ use tauri::{Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_updater::UpdaterExt;
 use tokio_util::sync::CancellationToken;
 
+/// Bounded log scrollback so a long-running session cannot grow memory.
+#[derive(Default)]
+struct LogStore(Mutex<Vec<lifecycle::LogLine>>);
+const LOG_HISTORY_LIMIT: usize = 2000;
+impl LogStore {
+    fn push(&self, lines: &[lifecycle::LogLine]) {
+        let mut history = self.0.lock().expect("log lock");
+        if history.len() + lines.len() > LOG_HISTORY_LIMIT {
+            let overflow = (history.len() + lines.len() - LOG_HISTORY_LIMIT).min(history.len());
+            history.drain(0..overflow);
+        }
+        history.extend_from_slice(lines);
+    }
+    fn take(&self) -> Vec<lifecycle::LogLine> {
+        self.0.lock().expect("log lock").drain(..).collect()
+    }
+}
 struct AppState {
     controller: tokio::sync::Mutex<Controller>,
     snapshot: Mutex<Status>,
     cancellation: Mutex<CancellationToken>,
+    logs: Arc<LogStore>,
 }
 fn local(window: &WebviewWindow) -> Result<()> {
     let url = window
@@ -42,6 +60,29 @@ fn local(window: &WebviewWindow) -> Result<()> {
 }
 fn snapshot(state: &AppState, status: &Status) {
     *state.snapshot.lock().expect("status lock") = status.clone();
+}
+/// Stops the owned sandbox and exits; the tray menu is the explicit exit.
+fn shutdown(handle: &tauri::AppHandle) {
+    let handle = handle.clone();
+    let state = handle.state::<Arc<AppState>>().inner().clone();
+    state.cancellation.lock().expect("cancel lock").cancel();
+    tauri::async_runtime::spawn(async move {
+        let mut controller = state.controller.lock().await;
+        if controller.stop().await.is_ok() {
+            handle.exit(0);
+        } else {
+            snapshot(&state, &controller.status);
+            if let Some(setup) = handle.get_webview_window("setup") {
+                let _ = setup.show();
+            }
+        }
+    });
+}
+fn tray_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem};
+    let open = MenuItem::with_id(app, "tray-open", "Open DSH Desktop", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "tray-quit", "Quit", true, None::<&str>)?;
+    Menu::with_items(app, &[&open, &quit])
 }
 #[tauri::command]
 fn status(window: WebviewWindow, state: State<'_, Arc<AppState>>) -> Result<Status> {
@@ -155,28 +196,74 @@ async fn check_updates(window: WebviewWindow, state: State<'_, Arc<AppState>>) -
 struct NetworkPolicyInput {
     additional_blocks: Vec<String>,
     #[serde(default)]
-    allowed_hosts: Vec<AllowedHostInput>,
+    allowed_endpoints: Vec<AllowedEndpointInput>,
+    #[serde(default)]
+    cgnat_endpoints: Vec<AllowedEndpointInput>,
 }
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct AllowedHostInput {
+struct AllowedEndpointInput {
     address: String,
+    /// "TCP" or "UDP"; the controller parses it authoritatively.
+    protocol: String,
+    ports: Vec<u16>,
     #[serde(default)]
     label: Option<String>,
 }
-impl From<NetworkPolicyInput> for NetworkPolicy {
-    fn from(input: NetworkPolicyInput) -> Self {
-        Self {
+/// A legacy IP-only exception preserved as disabled pending user input.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingExceptionView {
+    address: String,
+    label: Option<String>,
+    /// Public addresses need no exception at all: public egress is open.
+    unnecessary: bool,
+}
+fn view_endpoints(list: &[AllowedEndpoint]) -> Vec<AllowedEndpointInput> {
+    list.iter()
+        .map(|endpoint| AllowedEndpointInput {
+            address: endpoint.address.clone(),
+            protocol: match endpoint.protocol {
+                sandbox_controller::compose::Protocol::Tcp => "TCP".to_owned(),
+                sandbox_controller::compose::Protocol::Udp => "UDP".to_owned(),
+            },
+            ports: endpoint.ports.clone(),
+            label: endpoint.label.clone(),
+        })
+        .collect()
+}
+impl TryFrom<AllowedEndpointInput> for AllowedEndpoint {
+    type Error = Error;
+    fn try_from(endpoint: AllowedEndpointInput) -> Result<Self> {
+        let protocol = match endpoint.protocol.trim().to_uppercase().as_str() {
+            "TCP" => sandbox_controller::compose::Protocol::Tcp,
+            "UDP" => sandbox_controller::compose::Protocol::Udp,
+            _ => return Err(Error::invalid("The endpoint protocol must be TCP or UDP.")),
+        };
+        Ok(Self {
+            address: endpoint.address,
+            protocol,
+            ports: endpoint.ports,
+            label: endpoint.label,
+        })
+    }
+}
+impl TryFrom<NetworkPolicyInput> for NetworkPolicy {
+    type Error = Error;
+    fn try_from(input: NetworkPolicyInput) -> Result<Self> {
+        Ok(Self {
             additional_blocks: input.additional_blocks,
-            allowed_hosts: input
-                .allowed_hosts
+            allowed_endpoints: input
+                .allowed_endpoints
                 .into_iter()
-                .map(|host| AllowedHost {
-                    address: host.address,
-                    label: host.label,
-                })
-                .collect(),
-        }
+                .map(AllowedEndpoint::try_from)
+                .collect::<Result<_>>()?,
+            cgnat_endpoints: input
+                .cgnat_endpoints
+                .into_iter()
+                .map(AllowedEndpoint::try_from)
+                .collect::<Result<_>>()?,
+        })
     }
 }
 #[derive(serde::Serialize)]
@@ -185,7 +272,14 @@ struct NetworkPolicyView {
     /// The protected baseline; the UI shows it read-only and never edits it.
     protected: Vec<String>,
     additional_blocks: Vec<String>,
-    allowed_hosts: Vec<AllowedHostInput>,
+    allowed_endpoints: Vec<AllowedEndpointInput>,
+    /// The bounded shared carrier-NAT (Tailscale) endpoint exceptions.
+    cgnat_endpoints: Vec<AllowedEndpointInput>,
+    /// Legacy IP-only entries kept disabled until the user chooses protocol
+    /// and ports; public addresses are flagged unnecessary.
+    pending_exceptions: Vec<PendingExceptionView>,
+    /// True once legacy IP-only settings were migrated at this startup.
+    migrated_from_ip_only: bool,
 }
 #[tauri::command]
 async fn get_network_policy(
@@ -194,19 +288,23 @@ async fn get_network_policy(
 ) -> Result<NetworkPolicyView> {
     local(&window)?;
     let controller = state.controller.lock().await;
+    let policy = &controller.settings.network_policy;
     Ok(NetworkPolicyView {
         protected: NetworkPolicy::protected_baseline(),
-        additional_blocks: controller.settings.network_policy.additional_blocks.clone(),
-        allowed_hosts: controller
+        additional_blocks: policy.additional_blocks.clone(),
+        allowed_endpoints: view_endpoints(&policy.allowed_endpoints),
+        cgnat_endpoints: view_endpoints(&policy.cgnat_endpoints),
+        pending_exceptions: controller
             .settings
-            .network_policy
-            .allowed_hosts
+            .pending_exceptions
             .iter()
-            .map(|host| AllowedHostInput {
-                address: host.address.clone(),
-                label: host.label.clone(),
+            .map(|entry| PendingExceptionView {
+                address: entry.address.clone(),
+                label: entry.label.clone(),
+                unnecessary: entry.unnecessary,
             })
             .collect(),
+        migrated_from_ip_only: controller.settings.migrated_from_ip_only,
     })
 }
 #[tauri::command]
@@ -217,7 +315,7 @@ async fn set_network_policy(
 ) -> Result<()> {
     local(&window)?;
     let mut controller = state.controller.lock().await;
-    controller.set_network_policy(policy.into())?;
+    controller.set_network_policy(NetworkPolicy::try_from(policy)?)?;
     snapshot(&state, &controller.status);
     Ok(())
 }
@@ -232,6 +330,43 @@ async fn set_background(
     controller.background(enabled)?;
     snapshot(&state, &controller.status);
     Ok(())
+}
+/// The redacted log lines collected since the interface last asked.
+#[tauri::command]
+fn take_logs(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<lifecycle::LogLine>> {
+    local(&window)?;
+    Ok(state.logs.take())
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DataMountInput {
+    /// `null` or empty removes the mapping and restores the session volume.
+    path: Option<String>,
+}
+#[tauri::command]
+async fn set_data_mount(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    input: DataMountInput,
+) -> Result<()> {
+    local(&window)?;
+    let mut controller = state.controller.lock().await;
+    controller.set_data_mount(input.path.as_deref())?;
+    snapshot(&state, &controller.status);
+    Ok(())
+}
+/// Removes any pending host-folder mapping and reports the empty draft.
+#[tauri::command]
+async fn get_data_mount(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<String>> {
+    local(&window)?;
+    let controller = state.controller.lock().await;
+    Ok(controller.settings.data_mount.clone())
 }
 #[tauri::command]
 async fn native_update(window: WebviewWindow, state: State<'_, Arc<AppState>>) -> Result<()> {
@@ -301,13 +436,15 @@ fn main() {
             let submenu = tauri::menu::Submenu::with_items(app, "Sandbox", true, &[&settings])?;
             tauri::menu::Menu::with_items(app, &[&submenu])
         })
-        .on_menu_event(|app, event| {
-            if event.id().as_ref() == "sandbox-settings"
-                && let Some(window) = app.get_webview_window("setup")
-            {
-                let _ = window.show();
-                let _ = window.set_focus();
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "sandbox-settings" | "tray-open" => {
+                if let Some(window) = app.get_webview_window("setup") {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
             }
+            "tray-quit" => shutdown(app),
+            _ => {}
         })
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             #[cfg(feature = "native-smoke")]
@@ -320,6 +457,21 @@ fn main() {
                 let _ = window.set_focus();
             }
         }))
+        .on_tray_icon_event(|tray, event| {
+            use tauri::tray::TrayIconEvent;
+            if let TrayIconEvent::Click {
+                button: tauri::tray::MouseButton::Left,
+                button_state: tauri::tray::MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                if let Some(window) = app.get_webview_window("setup") {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
+        })
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             status,
@@ -331,7 +483,10 @@ fn main() {
             set_background,
             native_update,
             get_network_policy,
-            set_network_policy
+            set_network_policy,
+            take_logs,
+            get_data_mount,
+            set_data_mount
         ])
         .setup(|app| {
             let resource = app.path().resource_dir()?.join("resources");
@@ -364,18 +519,45 @@ fn main() {
                 snapshot: Mutex::new(controller.status.clone()),
                 cancellation: Mutex::new(CancellationToken::new()),
                 controller: tokio::sync::Mutex::new(controller),
+                logs: Arc::new(LogStore::default()),
             });
             let weak = Arc::downgrade(&state);
-            state
-                .controller
-                .try_lock()
-                .expect("new controller lock")
-                .observer = Some(Arc::new(move |status| {
-                if let Some(state) = weak.upgrade() {
-                    snapshot(&state, status);
-                }
-            }));
+            let logs = state.logs.clone();
+            {
+                let mut controller = state.controller.try_lock().expect("new controller lock");
+                controller.observer = Some(Arc::new(move |status| {
+                    if let Some(state) = weak.upgrade() {
+                        snapshot(&state, status);
+                    }
+                }));
+                controller.log_observer = Some(Arc::new(move |lines| {
+                    logs.push(lines);
+                }));
+            }
             app.manage(state.clone());
+            // The status-bar tray is how the user reopens the window and
+            // exits while the sandbox keeps running.
+            let icon = app.handle().default_window_icon().cloned().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "The application icon is missing; the tray cannot be created.",
+                )
+            })?;
+            let tray = tauri::tray::TrayIconBuilder::new()
+                .icon(icon)
+                .menu(&tray_menu(app)?)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "tray-open" => {
+                        if let Some(window) = app.get_webview_window("setup") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    "tray-quit" => shutdown(app),
+                    _ => {}
+                })
+                .build(app)?;
+            let _ = tray;
             #[cfg(feature = "native-smoke")]
             smoke::run(app.handle().clone(), state.clone());
             let handle = app.handle().clone();
@@ -387,6 +569,8 @@ fn main() {
                         continue;
                     };
                     if controller.status.phase == Phase::Ready {
+                        // Best-effort: poll_logs delivers redacted lines to the log observer.
+                        let _ = controller.poll_logs().await;
                         if controller.current_url().await.is_err() {
                             controller.status.phase = Phase::Failed;
                             controller.status.failure = Some(Error::new(
@@ -424,7 +608,7 @@ fn main() {
                 let state = handle.state::<Arc<AppState>>().inner().clone();
                 let keep_running = {
                     let status = state.snapshot.lock().expect("status lock");
-                    status.background && status.phase == Phase::Ready
+                    status.phase == Phase::Ready
                 };
                 if !keep_running {
                     state.cancellation.lock().expect("cancel lock").cancel();
@@ -434,7 +618,11 @@ fn main() {
                     if label == "product" && controller.status.phase != Phase::Ready {
                         return;
                     }
-                    if controller.settings.background && controller.status.phase == Phase::Ready {
+                    // A ready sandbox minimizes to the status bar instead of
+                    // stopping; the tray menu is the explicit exit. The smoke
+                    // run has no tray to quit from, so it drives the same
+                    // shutdown explicitly (see the smoke module).
+                    if controller.status.phase == Phase::Ready {
                         if let Some(window) = handle.get_webview_window(&label) {
                             let _ = window.hide();
                         }
@@ -459,20 +647,7 @@ fn main() {
         } = event
         {
             api.prevent_exit();
-            let handle = handle.clone();
-            let state = handle.state::<Arc<AppState>>().inner().clone();
-            state.cancellation.lock().expect("cancel lock").cancel();
-            tauri::async_runtime::spawn(async move {
-                let mut controller = state.controller.lock().await;
-                if controller.stop().await.is_ok() {
-                    handle.exit(0);
-                } else {
-                    snapshot(&state, &controller.status);
-                    if let Some(window) = handle.get_webview_window("setup") {
-                        let _ = window.show();
-                    }
-                }
-            });
+            shutdown(handle);
         }
     });
 }

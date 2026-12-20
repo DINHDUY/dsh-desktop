@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-data-mount"
+description = "Enables the set_data_mount command without any pre-configured scope."
+commands.allow = ["set_data_mount"]
+
+[[permission]]
+identifier = "deny-set-data-mount"
+description = "Denies the set_data_mount command without any pre-configured scope."
+commands.deny = ["set_data_mount"]

@@ -16,6 +16,9 @@ fn main() {
             "get_network_policy",
             "set_network_policy",
             "native_update",
+            "take_logs",
+            "get_data_mount",
+            "set_data_mount",
         ]),
     ))
     .expect("Tauri permission generation failed");

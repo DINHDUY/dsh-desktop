@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { validateDelivery } from "../scripts/runtime-delivery.mjs";
+
 it("runtime preparation rejects unsafe executables and incomplete platform delivery", () => {
   const artifact = {
     url: "https://example.invalid/tools.tar",

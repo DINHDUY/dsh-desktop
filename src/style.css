@@ -191,7 +191,8 @@ input {
   flex-wrap: wrap;
   margin: 8px 0;
 }
-.policy-row input {
+.policy-row input,
+.policy-row select {
   font: inherit;
   font-size: 14px;
   padding: 9px 12px;
@@ -203,11 +204,110 @@ input {
   flex: 1 1 140px;
   min-width: 0;
 }
+.policy-row select {
+  flex: 0 0 auto;
+}
+.policy-row input[id$="-ports"] {
+  flex: 0 1 110px;
+}
 .policy-row button {
   flex: none;
 }
-#restart-required {
-  color: light-dark(#7a4e00, #ffd591);
+#restart-required,
+#mount-error,
+#policy-error {
+  color: light-dark(#9c2437, #ffb2bf);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.tabs {
+  display: flex;
+  gap: 8px;
+  margin: 0 0 20px;
+  border-bottom: 1px solid light-dark(#d9dee6, #38404d);
+}
+.tabs button {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  padding: 10px 14px;
+  color: light-dark(#555d6b, #b1b8c5);
+}
+.tabs button:hover {
+  background: transparent;
+  color: inherit;
+}
+.tabs button.active {
+  color: inherit;
+  border-bottom-color: light-dark(#3c5c9e, #90b4fc);
+  font-weight: 600;
+}
+.steps {
+  list-style: none;
+  margin: 16px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+.step {
+  font-size: 13px;
+  line-height: 1.5;
+  padding: 6px 10px;
+  border-radius: 8px;
+  color: light-dark(#555d6b, #b1b8c5);
+}
+.step::before {
+  content: "○ ";
+}
+.step-running {
+  color: inherit;
+  background: light-dark(#e9edf5, #2c3545);
+  font-weight: 500;
+}
+.step-running::before {
+  content: "● ";
+  color: light-dark(#3c5c9e, #90b4fc);
+}
+.step-done {
+  color: inherit;
+}
+.step-done::before {
+  content: "✓ ";
+  color: light-dark(#1e7a3c, #7fd59a);
+}
+.step-failed::before {
+  content: "✕ ";
+  color: light-dark(#9c2437, #ffb2bf);
+}
+.step-failed {
+  color: light-dark(#9c2437, #ffb2bf);
+  background: light-dark(#fff0f2, #3a2027);
+}
+.log-actions {
+  margin: 8px 0;
+}
+.log-list {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  height: 180px;
+  overflow-y: auto;
+  padding: 10px 12px;
+  border: 1px solid light-dark(#d9dee6, #38404d);
+  border-radius: 8px;
+  background: light-dark(#fff, #171b22);
+  overflow-wrap: anywhere;
+}
+.log-line {
+  white-space: pre-wrap;
+}
+.log-source {
+  color: light-dark(#555d6b, #8f98a8);
+  font-weight: 600;
+}
+#minimized-hint {
+  margin-top: 20px;
 }
 @media (max-width: 480px) {
   main {

@@ -1,14 +1,65 @@
 # Local development stack. Hardened like `make sandbox-run`, but on its own
 # network and volume so it can never touch the Quadlet service's state.
 # For the production path use `make quadlet-install` (see quadlet/).
+#
+# Isolation topology (network-guard):
+#   guard owns the network attachment, the loopback publication and the
+#   egress firewall (namespace nftables). The harness shares the guard's
+#   network namespace and starts only after the guard reports policy
+#   readiness. The desktop app re-renders this source with owner-specific
+#   images, ports, routes and the compiled firewall policy document.
 services:
+  guard:
+    image: localhost/deepseek-sandbox-guard:latest
+    build:
+      context: ../deepseek-sandbox-desktop/guard
+      dockerfile: Containerfile
+    networks:
+      - default
+    cap_add:
+      - NET_ADMIN
+    # The namespace firewall is the guard's only privilege; the product UI
+    # port is published from this namespace-owning service.
+    ports:
+      - "127.0.0.1:${WEB_PORT:-8081}:8080"
+    # Same hardening as the harness; the guard keeps exactly CAP_NET_ADMIN.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges
+      - mask=/proc/kcore
+      - mask=/proc/sched_debug
+    x-podman.no_hosts: true
+    init: true
+    read_only: true
+    tmpfs:
+      - /run:rw,size=1m,mode=1777
+    pids_limit: 64
+    sysctls:
+      net.ipv4.ip_forward: "0"
+    mem_limit: 128m
+    cpus: 0.5
+    labels:
+      io.deepseek.sandbox: "true"
+    healthcheck:
+      # Placeholder only; the desktop renderer replaces it with the guard's
+      # machine-readable policy self-check bound to the compiled ruleset.
+      test: ["CMD", "true"]
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+
   harness:
     image: localhost/deepseek-harness:latest
     build:
       context: .
       dockerfile: Containerfile
-    ports:
-      - "127.0.0.1:${WEB_PORT:-8081}:8080"   # dsh web, loopback only (8080 is used by `make sandbox-run`)
+    # Shares the guard's network namespace; no independent attachment.
+    network_mode: service:guard
+    depends_on:
+      guard:
+        condition: service_healthy
     environment:
       # Pass-through: set in your shell to inject, or leave unset and enter the
       # key in the web Models page after the app starts. Keys are optional.
@@ -17,8 +68,6 @@ services:
       EXA_API_KEY:
     volumes:
       - deepseek-harness-dev-data:/home/dshuser/data
-    networks:
-      - default
     # Same hardening as the sandbox/Quadlet paths.
     cap_drop:
       - ALL
@@ -61,6 +110,10 @@ networks:
     # more specific connected route, so its gateway and published ports still work.
     # x-podman.routes is the only way to express repeated --route here: plain
     # driver_opts puts each key in its own --opt and podman rejects that.
+    # The namespace firewall is the primary endpoint-level control; these
+    # blackholes remain an independent defense layer. The desktop renderer
+    # rewrites this list from the validated policy (baseline + user blocks +
+    # one "<ip>/32,<gateway>" override per allowed address).
     # To let this stack reach one LAN host, append "<ip>/32,10.89.204.1".
     x-podman.routes:
       - 192.168.1.0/24,blackhole

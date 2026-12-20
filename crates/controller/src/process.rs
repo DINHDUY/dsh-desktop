@@ -182,10 +182,24 @@ pub async fn execute(
     let output = output
         .map_err(|_| Error::new("process", "Runtime output could not be read."))?
         .map_err(Error::io)?;
-    let _diagnostics = diagnostics
+    let diagnostics = diagnostics
         .map_err(|_| Error::new("process", "Runtime output could not be read."))?
         .map_err(Error::io)?;
     if !outcome?.success() {
+        // Diagnostics only reach stderr for explicitly opted-in test runs;
+        // public errors and logs never carry runtime output.
+        if std::env::var_os("DSH_DEBUG_RUNTIME").is_some() {
+            eprintln!(
+                "runtime diagnostics ({}): {}",
+                command
+                    .as_std()
+                    .get_args()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                String::from_utf8_lossy(&diagnostics),
+            );
+        }
         return Err(Error::new(
             "runtime_command",
             "A runtime operation failed. Check Podman connectivity and available resources, then retry.",

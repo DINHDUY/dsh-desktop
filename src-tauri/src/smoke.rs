@@ -71,10 +71,11 @@ pub fn report(candidate: &tauri::Url, allowed: bool) {
 pub const SCRIPT: &str = r#"
 window.addEventListener('load', async () => {
   const bridge = typeof window.__TAURI_INTERNALS__?.invoke === 'function';
-  const commands = ['status','start','stop','restart','cancel','check_updates','set_background','native_update','set_network_policy','get_network_policy'];
+  const commands = ['status','start','stop','restart','cancel','check_updates','set_background','native_update','set_network_policy','get_network_policy','take_logs','get_data_mount','set_data_mount'];
   const results = [];
   for (const command of commands) {
-    try { await window.__TAURI_INTERNALS__.invoke(command, {enabled:false}); results.push({command,denied:false}); }
+    const args = command === 'set_data_mount' ? {input:{path:null}} : {enabled:false};
+    try { await window.__TAURI_INTERNALS__.invoke(command, args); results.push({command,denied:false}); }
     catch(error) { results.push({command,denied:bridge && String(error).includes('not allowed') || bridge && String(error).includes('permissions')}); }
   }
   const deadline = performance.now()+15000;
@@ -135,6 +136,10 @@ pub fn run(app: tauri::AppHandle, state: Arc<AppState>) {
             window
                 .close()
                 .map_err(|_| Error::new("native_smoke", "Cannot request shutdown window close"))?;
+            // A ready-window close only hides to the tray; the smoke run has
+            // no tray to quit from, so it performs the explicit shutdown:
+            // stop the owned sandbox and exit with the process.
+            crate::shutdown(&app);
             Ok(())
         }
         .await;

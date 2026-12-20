@@ -1,0 +1,16 @@
+# Network guard: a minimal, pinned, reproducible policy installer.
+# It contains nftables and Python for deterministic rule compilation only;
+# there is no shell-facing API, no inbound management listener, no
+# persistent storage and no Podman socket. The image ships no general-
+# purpose network service.
+FROM docker.io/library/alpine:3.20
+
+RUN apk add --no-cache python3 nftables \
+    && adduser -H -D -s /sbin/nologin dshguard \
+    && rm -rf /var/cache/apk/*
+
+COPY guard.py /opt/dsh-guard/guard.py
+
+USER dshguard
+ENTRYPOINT []
+CMD []

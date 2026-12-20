@@ -134,12 +134,17 @@ async function prepare() {
     if (!identifier(name) || typeof service.image !== "string")
       throw new Error("Every service/profile requires a runtime image");
     // All profiles are bundled. Build instructions remain only in the source used by CI.
-    const reference =
-      name === "harness"
-        ? development
-          ? process.env.DSH_DEVELOPMENT_IMAGE || service.image
-          : process.env.DSH_IMAGE_REPOSITORY
-        : service.image;
+    // The namespace guard has its own image and release reference; the
+    // harness keeps the published product-image reference.
+    const developmentReference =
+      name === "guard"
+        ? process.env.DSH_DEVELOPMENT_GUARD_IMAGE || service.image
+        : process.env.DSH_DEVELOPMENT_IMAGE || service.image;
+    const publishedReference =
+      name === "guard"
+        ? process.env.DSH_GUARD_IMAGE_REPOSITORY
+        : process.env.DSH_IMAGE_REPOSITORY;
+    const reference = development ? developmentReference : publishedReference;
     if (
       !reference ||
       (!development && !/^ghcr\.io\/.+@sha256:[0-9a-f]{64}$/u.test(reference))

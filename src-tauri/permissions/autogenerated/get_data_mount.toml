@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-data-mount"
+description = "Enables the get_data_mount command without any pre-configured scope."
+commands.allow = ["get_data_mount"]
+
+[[permission]]
+identifier = "deny-get-data-mount"
+description = "Denies the get_data_mount command without any pre-configured scope."
+commands.deny = ["get_data_mount"]

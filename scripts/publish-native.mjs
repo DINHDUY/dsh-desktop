@@ -1,18 +1,19 @@
 import { spawn } from "node:child_process";
-import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
 import { createWriteStream } from "node:fs";
 import {
   copyFile,
   mkdir,
   mkdtemp,
-  readFile,
   readdir,
+  readFile,
   rm,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { verifyArtifact } from "./native-release.mjs";
+
 const channel = JSON.parse(await readFile("dist/native-channel.json", "utf8"));
 const repository = `${process.env.DSH_GITHUB_OWNER}/${process.env.DSH_GITHUB_REPOSITORY}`;
 if (
@@ -82,7 +83,7 @@ if (process.argv[2] === "verify") {
         "--title",
         `DSH Desktop ${channel.version}`,
         "--notes",
-        "Signed desktop installers and updater artifacts. Sessions remain in the dedicated Podman volume.",
+        "Signed desktop installers and updater artifacts. Sessions remain in the dedicated Podman volume. Network exceptions migrated from the older all-ports list stay disabled as pending entries: open Settings and confirm a protocol and explicit ports for each one before any of them can be allowed.",
         ...assets,
       ],
       { stdio: "inherit" },

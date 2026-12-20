@@ -194,6 +194,9 @@ try {
     "native_update",
     "set_network_policy",
     "get_network_policy",
+    "take_logs",
+    "get_data_mount",
+    "set_data_mount",
   ];
   if (
     !background ||
@@ -242,16 +245,31 @@ try {
     /* Startup may fail before allocating an owner. */
   }
   if (settings && /^[a-z0-9_-]+$/u.test(settings.owner)) {
-    const ids = await runtime([
+    const rows = await runtime([
       "ps",
       "--all",
       "--filter",
       `label=io.deepseek.desktop.owner=${settings.owner}`,
       "--format",
-      "{{.ID}}",
+      "{{.ID}} {{.Names}}",
     ]);
-    for (const id of ids.trim().split(/\s+/u).filter(Boolean))
-      await runtime(["rm", "--force", id]);
+    // The guard owns the shared network namespace: Podman refuses to remove
+    // it while a dependent container exists, so dependents go first.
+    const ids = rows
+      .trim()
+      .split(/\s+/u)
+      .filter(Boolean)
+      .reduce(
+        (ordered, row) => {
+          const [id, ...names] = row.split(" ");
+          if (names.join(" ").endsWith("-guard")) ordered[1].push(id);
+          else ordered[0].push(id);
+          return ordered;
+        },
+        [[], []],
+      )
+      .flat();
+    for (const id of ids) await runtime(["rm", "--force", id]);
     for (const [kind, suffix] of [
       ["network", "net"],
       ["volume", "data"],

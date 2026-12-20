@@ -226,12 +226,14 @@ async fn scenario(controller: &mut Controller, guard: &mut Cleanup) -> Result<()
     )?;
     // A settings edit validates and persists without touching the running
     // network, and surfaces restart-required until an explicit restart.
-    let test_host = compose::AllowedHost {
+    let test_host = compose::AllowedEndpoint {
         address: "192.168.127.10/32".into(),
+        protocol: compose::Protocol::Tcp,
+        ports: vec![443],
         label: Some("test-host".into()),
     };
     controller.set_network_policy(compose::NetworkPolicy {
-        allowed_hosts: vec![test_host.clone()],
+        allowed_endpoints: vec![test_host.clone()],
         ..compose::NetworkPolicy::default()
     })?;
     check(

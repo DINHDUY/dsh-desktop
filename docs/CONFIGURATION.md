@@ -6,12 +6,13 @@ Examples below use fictional owners, URLs and keys. Replace angle-bracket placeh
 
 ## Local development and tests
 
-For an Apple Silicon Mac with the sibling sandbox image already built and a running supported Podman machine:
+For an Apple Silicon Mac with the sibling sandbox image and the network-guard image (`podman build -f guard/Containerfile guard` from this repository) already built, and a running supported Podman machine:
 
 ```dotenv
 DSH_DEVELOPMENT=1
 DSH_IMAGE_PLATFORM=linux/arm64
 DSH_DEVELOPMENT_IMAGE=localhost/deepseek-harness:latest
+DSH_DEVELOPMENT_GUARD_IMAGE=localhost/deepseek-sandbox-guard:latest
 
 DSH_PODMAN_CONNECTION=podman-machine-default
 
@@ -25,6 +26,7 @@ DSH_TEST_PROVIDER=/opt/homebrew/bin/podman-compose
 | `DSH_DEVELOPMENT`                      | `1` permits local development images. Use `0` for production releases.                                                       |
 | `DSH_IMAGE_PLATFORM`                   | `linux/arm64` for ARM64, including Apple Silicon; `linux/amd64` for Intel/AMD x64. Containers use Linux on every desktop OS. |
 | `DSH_DEVELOPMENT_IMAGE`                | Image already present in Podman. Blank uses the sibling compose's image.                                                     |
+| `DSH_DEVELOPMENT_GUARD_IMAGE`          | Network-guard image already present in Podman (`podman build -f guard/Containerfile guard`). Blank uses the compose's image. |
 | `DSH_PODMAN_CONNECTION`                | Podman connection used when preparing image archives.                                                                        |
 | `DSH_TEST_CONNECTION`                  | Connection used by real Podman/native tests. Blank selects rootless local Podman on Linux.                                   |
 | `DSH_TEST_PODMAN`, `DSH_TEST_PROVIDER` | Executable paths. Blank searches `PATH`. Native tests can use a packaged helper without a globally installed provider.       |
@@ -50,12 +52,19 @@ On Windows, set the corresponding process environment variables in your shell or
 
 ## Network isolation
 
-The sandbox network is configurable from the setup window's **Network isolation** section; there is no environment-variable override. The protected blocked baseline (private, link-local and carrier-grade ranges) is compiled into the controller, is verified as an effective route set after every start, and cannot be removed. On top of the baseline you can:
+The sandbox network is configurable from the setup window's **Settings** tab, in the **Network isolation** section; there is no environment-variable override. The protected blocked baseline (private, link-local and carrier-grade ranges) is compiled into the controller, is verified as an effective route set after every start, and cannot be removed. On top of the baseline you can:
 
 - add up to 16 additional blackhole CIDRs (canonical IPv4, network address only);
-- allow up to 32 individual private hosts as `/32` gateway-routed exceptions, each with an optional display label.
+- allow up to 32 individual private hosts as `/32` gateway-routed exceptions, each with an optional display label;
+- except up to 4 individual shared carrier-NAT hosts (the small "Shared tailnet / carrier-NAT hosts" list) from the protected `100.64.0.0/10` blackhole, also as `/32` gateway routes with optional labels.
 
-Hostnames, non-`/32` prefixes, ranges covering the app's own subnet and special-purpose addresses (loopback, multicast, broadcast, CGNAT, the app subnet) are rejected. Allowed hosts are reachable by every process and agent command running inside the sandbox; keep routers, storage administration and credential services off the list. Saving a policy never touches a running network: the desktop shows a restart-required notice and the change applies only at the next start or explicit restart. The desired and last-verified-applied policies are persisted in `settings.json` (`network_policy`, `applied_network`); a missing value means unknown until the next verified launch.
+Hostnames, non-`/32` prefixes, ranges covering the app's own subnet and special-purpose addresses (loopback, unspecified, multicast, broadcast, link-local, the app subnet) are rejected, and the two host channels are separated: CGNAT addresses are refused by the private list and private addresses by the shared list. Because the CGNAT range `100.64.0.0/10` — which includes Tailscale `100.x.y.z` addresses — is shared with ISP and overlay infrastructure, only the narrow per-address exceptions are allowed there; the `/10` blackhole itself can never be removed. Treat tailnet peers as trusted LAN devices before excepting one; exposing or proxying the service on an allowed private address remains the tighter option. The settings UI applies the same channel and address-class rejections inline before an entry can be added. Allowed hosts are reachable by every process and agent command running inside the sandbox; keep routers, storage administration and credential services off the list. Saving a policy never touches a running network: the desktop shows a restart-required notice and the change applies only at the next start or explicit restart. The desired and last-verified-applied policies are persisted in `settings.json` (`network_policy`, `applied_network`); a missing value means unknown until the next verified launch.
+
+## Setup window progress, logs and data mount
+
+While the sandbox starts, the setup window lists each lifecycle step (Podman runtime check, image loading, network isolation, session volume, container start, isolation verification, application health) with its current state. The same window shows a live log feed composed of startup diagnostics and the containers' own output; every line passes through the controller's redaction so startup tokens never reach the interface. When the sandbox is ready, closing the window minimizes it to the system tray — reopen it from the tray icon or quit the app (which also stops the sandbox) from the tray menu.
+
+The **Settings** tab also exposes an optional host-folder mapping mounted read-write at `/data` inside the sandbox. By default nothing is mapped and the container keeps its own persistent session volume. The mapping must be an existing absolute directory; protected system directories are refused. As with the network policy, saving a folder never restarts a running sandbox: the notice shows a restart-required state and the mount applies only at the next start or explicit restart. The desired folder is persisted in `settings.json` (`data_mount`); `applied_data_mount` records the last verified launch.
 
 Dependency advisories are gated by `pnpm audit` (`scripts/audit.mjs` plus `audit-policy.json`); any known vulnerability fails the gate, and each policy entry names a maintained transitive dependency with rationale and follow-up. The same entrypoint runs in CI.
 

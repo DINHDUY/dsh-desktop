@@ -1,6 +1,8 @@
 use crate::{
     auth, compose,
     error::{Error, Result},
+    firewall,
+    firewall::{GUARD_MEMORY_LIMIT, GUARD_NANO_CPUS, GUARD_PIDS_LIMIT},
     images,
     manifest::{Release, platform},
     process::Runner,
@@ -28,6 +30,48 @@ pub enum Phase {
     Recovering,
     Failed,
 }
+/// Lifecycle steps reported to the interface while the sandbox starts or
+/// stops. Labels are compile-time constants: only observable state crosses
+/// the native boundary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepState {
+    #[default]
+    Pending,
+    Running,
+    Done,
+    Failed,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Step {
+    Podman,
+    Isolation,
+    Images,
+    Policy,
+    Containers,
+    Health,
+    Ready,
+    Session,
+}
+impl Step {
+    const ALL: [Step; 8] = [
+        Step::Podman,
+        Step::Images,
+        Step::Policy,
+        Step::Session,
+        Step::Containers,
+        Step::Isolation,
+        Step::Health,
+        Step::Ready,
+    ];
+}
+/// One lifecycle step as rendered by the interface.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StepView {
+    pub id: Step,
+    pub state: StepState,
+}
 #[derive(Clone, Default, Serialize)]
 pub struct Status {
     pub phase: Phase,
@@ -35,6 +79,8 @@ pub struct Status {
     pub update: String,
     pub release: Option<String>,
     pub background: bool,
+    /// Per-step lifecycle progress; the interface renders owned labels.
+    pub steps: Vec<StepView>,
     /// True when the desired network policy differs from the verified applied
     /// policy while the sandbox is ready. Applying always requires an
     /// explicit, safe restart; settings edits never restart automatically.
@@ -52,6 +98,46 @@ struct Transaction {
 }
 /// Synchronous status observer; callbacks must not reenter lifecycle operations.
 pub type StatusObserver = std::sync::Arc<dyn Fn(&Status) + Send + Sync>;
+/// One diagnostic line for the interface log feed.
+#[derive(Clone, Debug, Serialize)]
+pub struct LogLine {
+    pub source: &'static str,
+    pub line: String,
+}
+/// Synchronous log observer; startup tokens are redacted before delivery.
+pub type LogObserver = std::sync::Arc<dyn Fn(&[LogLine]) + Send + Sync>;
+impl Step {
+    /// The full ordered step list in its pending state.
+    pub fn pending() -> Vec<StepView> {
+        Self::ALL
+            .iter()
+            .map(|step| StepView {
+                id: *step,
+                state: StepState::Pending,
+            })
+            .collect()
+    }
+}
+/// Replaces startup tokens so diagnostics can never carry them (product
+/// invariant); the token syntax matches the log marker `auth::token` reads.
+pub fn redact(line: &str) -> String {
+    if !line.contains("token=") {
+        return line.to_owned();
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(position) = rest.find("token=") {
+        out.push_str(&rest[..position]);
+        out.push_str("token=[redacted]");
+        let value = &rest[position + "token=".len()..];
+        let end = value
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .unwrap_or(value.len());
+        rest = &value[end..];
+    }
+    out.push_str(rest);
+    out
+}
 pub struct Controller {
     pub store: Store,
     pub settings: Settings,
@@ -65,6 +151,8 @@ pub struct Controller {
     etag: Option<String>,
     development: bool,
     pub observer: Option<StatusObserver>,
+    pub log_observer: Option<LogObserver>,
+    log_since: Option<u64>,
 }
 impl Controller {
     pub fn new(
@@ -82,6 +170,7 @@ impl Controller {
             } else {
                 String::new()
             },
+            steps: Step::pending(),
             ..Status::default()
         };
         Ok(Self {
@@ -97,16 +186,55 @@ impl Controller {
             etag: None,
             development,
             observer: None,
+            log_observer: None,
+            log_since: None,
         })
     }
     fn transition(&mut self, phase: Phase) {
-        // A desired policy that differs from the verified applied policy only
-        // demands an explicit restart once the sandbox is ready.
+        // Desired settings that differ from what the last verified launch
+        // applied only demand an explicit restart once the sandbox is ready.
         self.status.restart_required = phase == Phase::Ready
-            && self.settings.applied_network.as_ref() != Some(&self.settings.network_policy);
+            && (self.settings.applied_network.as_ref() != Some(&self.settings.network_policy)
+                || self.settings.applied_data_mount.as_deref()
+                    != self.settings.data_mount.as_deref());
         self.status.phase = phase;
         if let Some(observer) = &self.observer {
             observer(&self.status);
+        }
+    }
+    /// Moves one lifecycle step to a new state and notifies the observer.
+    fn step(&mut self, step: Step, state: StepState) {
+        if let Some(entry) = self.status.steps.iter_mut().find(|entry| entry.id == step) {
+            entry.state = state;
+        }
+        if let Some(observer) = &self.observer {
+            observer(&self.status);
+        }
+    }
+    /// Emits one redacted diagnostic line to the log observer, if any.
+    fn log(&self, source: &'static str, text: &str) {
+        let Some(observer) = &self.log_observer else {
+            return;
+        };
+        observer(&[LogLine {
+            source,
+            line: redact(text),
+        }]);
+    }
+    /// Emits every line of captured process output to the log observer.
+    fn log_output(&self, source: &'static str, output: &[u8]) {
+        let lines: Vec<LogLine> = String::from_utf8_lossy(output)
+            .lines()
+            .map(|line| LogLine {
+                source,
+                line: redact(line),
+            })
+            .filter(|line| !line.line.trim().is_empty())
+            .collect();
+        if let Some(observer) = &self.log_observer
+            && !lines.is_empty()
+        {
+            observer(&lines);
         }
     }
     pub async fn start(&mut self) -> Result<String> {
@@ -114,8 +242,20 @@ impl Controller {
             return self.current_url().await;
         }
         self.status.failure = None;
+        self.status.steps = Step::pending();
+        self.log_since = None;
         let result = self.start_inner().await;
         if let Err(error) = &result {
+            // Mark any step still running as failed so the interface shows
+            // exactly where startup stopped.
+            for entry in self
+                .status
+                .steps
+                .iter_mut()
+                .filter(|entry| entry.state == StepState::Running)
+            {
+                entry.state = StepState::Failed;
+            }
             self.transition(Phase::Failed);
             self.status.failure = Some(error.clone());
             // Cancellation cleanup uses a fresh token so owned resources can still be stopped.
@@ -136,6 +276,7 @@ impl Controller {
     }
     async fn start_inner(&mut self) -> Result<String> {
         self.transition(Phase::Provisioning);
+        self.step(Step::Podman, StepState::Running);
         if let Some(runner) = &mut self.runner {
             runner.cancel = self.cancel.clone();
         }
@@ -172,15 +313,33 @@ impl Controller {
         if let Some(runner) = &mut self.runner {
             runner.cancel = self.cancel.clone();
         }
+        self.step(Step::Podman, StepState::Done);
         self.recover_transaction().await?;
-        if self.settings.active.is_none() {
-            let bytes = std::fs::read(self.resources.join("manifest.json")).map_err(|_|Error::new("bundle_missing", "This build has no packaged image release. Prepare release resources and rebuild the installer."))?;
-            let release: Release = serde_json::from_slice(&bytes)
+        // A first start adopts the packaged bundle. A development build also
+        // re-adopts it on every start: the packaged resources are the
+        // authoritative build input, and an older stored release (for example
+        // one saved before a topology change) can no longer be rendered by
+        // this build. Pending update transactions keep priority.
+        if consult_packaged(
+            self.settings.active.as_ref(),
+            self.development,
+            pending_transaction(&self.settings),
+        ) {
+            let bytes = std::fs::read(self.resources.join("manifest.json")).map_err(|_| {
+                Error::new(
+                    "bundle_missing",
+                    "This build has no packaged image release. Prepare release resources and rebuild the installer.",
+                )
+            })?;
+            let packaged: Release = serde_json::from_slice(&bytes)
                 .map_err(|_| Error::invalid("The installed image manifest is invalid."))?;
-            release.validate(platform()?, env!("CARGO_PKG_VERSION"), self.development)?;
-            self.settings.highest_sequence = self.settings.highest_sequence.max(release.sequence);
-            self.settings.active = Some(release);
-            self.store.save(&self.settings)?;
+            packaged.validate(platform()?, env!("CARGO_PKG_VERSION"), self.development)?;
+            if changed_release(self.settings.active.as_ref(), &packaged) {
+                self.settings.highest_sequence =
+                    self.settings.highest_sequence.max(packaged.sequence);
+                self.settings.active = Some(packaged);
+                self.store.save(&self.settings)?;
+            }
         }
         if self.settings.ready.is_some() {
             return self.activate().await;
@@ -190,7 +349,9 @@ impl Controller {
     }
     async fn launch(&mut self, release: &Release) -> Result<String> {
         release.validate(platform()?, env!("CARGO_PKG_VERSION"), self.development)?;
+        let data_mount = self.settings.data_mount.clone();
         self.transition(Phase::Importing);
+        self.step(Step::Images, StepState::Running);
         images::ensure(
             self.runner()?,
             &self.store,
@@ -199,23 +360,45 @@ impl Controller {
             &self.settings.owner,
         )
         .await?;
+        self.step(Step::Images, StepState::Done);
+        self.log(
+            "controller",
+            &format!("Loading images for {}.", release.version),
+        );
         self.stop_owned().await?;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 8080))
             .or_else(|_| std::net::TcpListener::bind(("127.0.0.1", 0)))
             .map_err(Error::io)?;
         let port = listener.local_addr().map_err(Error::io)?.port();
+        self.step(Step::Policy, StepState::Running);
         let subnet = self.select_subnet().await?;
         let policy = compose::validate_policy(&self.settings.network_policy, Some(subnet))?;
-        let rendered = compose::prepare(release, &self.settings.owner, port, subnet, &policy)?;
+        let rendered = compose::prepare(
+            release,
+            &self.settings.owner,
+            port,
+            subnet,
+            &policy,
+            data_mount.as_deref().map(std::path::Path::new),
+        )?;
         let path = self.store.data.join("compose.yml");
         atomic(&path, rendered.as_bytes())?;
         self.reconcile_network(subnet, &policy).await?;
+        self.step(Step::Policy, StepState::Done);
+        self.step(Step::Session, StepState::Running);
         self.prepare_volume().await?;
+        self.step(Step::Session, StepState::Done);
         self.port = Some(port);
         self.transition(Phase::Starting);
         // Podman's forwarding process cannot inherit this listener. A bind race fails startup safely.
         drop(listener);
-        self.runner()?
+        self.step(Step::Containers, StepState::Running);
+        self.log(
+            "controller",
+            &format!("Starting containers on 127.0.0.1:{port}."),
+        );
+        let output = self
+            .runner()?
             .compose(
                 &path,
                 &self.project(),
@@ -229,16 +412,27 @@ impl Controller {
                 ],
             )
             .await?;
+        self.log_output("compose", &output);
+        self.step(Step::Containers, StepState::Done);
+        self.step(Step::Isolation, StepState::Running);
         self.verify_isolation(release).await?;
-        // Only a verified launch records the policy as applied; a failed
-        // startup keeps the desired policy pending and the sessions intact.
-        if self.settings.applied_network.as_ref() != Some(&policy) {
+        self.step(Step::Isolation, StepState::Done);
+        // Only a verified launch records the settings as applied; a failed
+        // startup keeps the desired settings pending and the sessions intact.
+        let applied = self.settings.applied_network.as_ref() != Some(&policy)
+            || self.settings.applied_data_mount.as_deref() != data_mount.as_deref();
+        if applied {
             self.settings.applied_network = Some(policy);
+            self.settings.applied_data_mount = data_mount;
             self.store.save(&self.settings)?;
         }
+        self.step(Step::Health, StepState::Running);
         let url = self.wait_ready().await?;
+        self.step(Step::Health, StepState::Done);
+        self.step(Step::Ready, StepState::Done);
         self.transition(Phase::Ready);
         self.status.release = Some(release.version.clone());
+        self.log_since = Some(0);
         Ok(url)
     }
     /// Validate and persist the desired network policy. Running networks are
@@ -249,6 +443,57 @@ impl Controller {
         self.store.save(&self.settings)?;
         let phase = self.status.phase.clone();
         self.transition(phase);
+        Ok(())
+    }
+    /// Validate and persist the desired host folder for the container's
+    /// `/data` mount. `None` removes the mapping: the container keeps its
+    /// persistent session volume. A running container is never touched; the
+    /// change applies at the next start or explicit restart.
+    pub fn set_data_mount(&mut self, path: Option<&str>) -> Result<()> {
+        let path = match path.map(str::trim).filter(|p| !p.is_empty()) {
+            None => None,
+            Some(path) => {
+                let canonical = compose::validate_data_mount(
+                    path,
+                    &[self.store.data.clone(), self.store.cache.clone()],
+                )?;
+                Some(canonical.to_string_lossy().into_owned())
+            }
+        };
+        self.settings.data_mount = path;
+        self.store.save(&self.settings)?;
+        let phase = self.status.phase.clone();
+        self.transition(phase);
+        Ok(())
+    }
+    /// The effective data mount recorded by the last verified launch.
+    pub fn applied_data_mount(&self) -> Option<&str> {
+        self.settings.applied_data_mount.as_deref()
+    }
+    /// Collects one batch of container output since the previous poll into
+    /// the log observer, redacted. Only meaningful while the sandbox has
+    /// started; every returned line is new since the last call.
+    pub async fn poll_logs(&mut self) -> Result<()> {
+        let name = format!("{}-harness", self.project());
+        let since = match self.log_since.take() {
+            Some(0) | None => None,
+            Some(since) => Some(since),
+        };
+        let since_text = since.map(|v| v.to_string());
+        let args: Vec<&str> = match &since_text {
+            None => vec!["logs", "--tail", "400", &name],
+            Some(text) => vec!["logs", "--since", text, &name],
+        };
+        let output = match self.runner()?.podman(&args, 30).await {
+            Ok(output) => output,
+            Err(_) => {
+                // A missing or stopped container simply has no log feed.
+                self.log_since = None;
+                return Ok(());
+            }
+        };
+        self.log_since = Some(current_unix_nanos());
+        self.log_output("container", &output);
         Ok(())
     }
     fn runner(&self) -> Result<&Runner> {
@@ -323,6 +568,10 @@ impl Controller {
         )?;
         Ok(())
     }
+    /// Owned containers in teardown order. Containers that depend on another
+    /// owned container are removed first: Podman refuses to remove a
+    /// container while dependents exist, and the guard owns the shared
+    /// network namespace every other container attaches to.
     async fn owned_containers(&self) -> Result<Vec<String>> {
         let list = self
             .runner()?
@@ -335,19 +584,33 @@ impl Controller {
                 "json",
             ])
             .await?;
-        list.as_array()
+        let mut containers: Vec<(String, bool)> = list
+            .as_array()
             .ok_or_else(|| Error::new("runtime_response", "Cannot enumerate owned containers."))?
             .iter()
             .map(|v| {
-                v["Id"]
+                let id = v["Id"]
                     .as_str()
                     .or_else(|| v["ID"].as_str())
-                    .map(str::to_owned)
                     .ok_or_else(|| {
                         Error::new("runtime_response", "Cannot identify an owned container.")
-                    })
+                    })?
+                    .to_owned();
+                let guard = v["Names"].as_array().is_some_and(|names| {
+                    names
+                        .iter()
+                        .any(|name| name.as_str().is_some_and(|name| name.ends_with("-guard")))
+                });
+                Ok((id, guard))
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        // Dependents first, the namespace-owning guard last. Ascending key:
+        // dependents sort by false (0), the guard by true (1).
+        containers.sort_by_key(|(_, guard)| *guard);
+        if std::env::var_os("DSH_DEBUG_RUNTIME").is_some() {
+            eprintln!("owned teardown order: {containers:?}");
+        }
+        Ok(containers.into_iter().map(|(id, _)| id).collect())
     }
     async fn stop_owned(&self) -> Result<()> {
         if self.runner.is_none() {
@@ -490,11 +753,16 @@ impl Controller {
         let port = self
             .port
             .ok_or_else(|| Error::new("port", "The loopback port has not been selected."))?;
+        let subnet = self
+            .settings
+            .subnet
+            .ok_or_else(|| Error::new("network", "The desktop subnet is not selected."))?;
         for (service, image) in &release.services {
             let name = format!("{}-{service}", self.project());
             let inspected = self.runner()?.json(&["inspect", &name]).await?;
             let c = &inspected[0];
             let host = &c["HostConfig"];
+            let guard = service == "guard";
             let checks = [
                 (
                     "ownership",
@@ -504,16 +772,25 @@ impl Controller {
                 ("privileged mode", host["Privileged"] == false),
                 (
                     "memory limit",
-                    host["Memory"].as_u64() == Some(4 * 1024 * 1024 * 1024),
+                    host["Memory"].as_u64()
+                        == Some(if guard {
+                            GUARD_MEMORY_LIMIT
+                        } else {
+                            4 * 1024 * 1024 * 1024
+                        }),
                 ),
                 (
                     "CPU limit",
-                    host["NanoCpus"].as_u64() == Some(2_000_000_000),
+                    host["NanoCpus"].as_u64()
+                        == Some(if guard {
+                            GUARD_NANO_CPUS
+                        } else {
+                            2_000_000_000
+                        }),
                 ),
-                ("process limit", host["PidsLimit"].as_u64() == Some(256)),
                 (
-                    "additional capabilities",
-                    host["CapAdd"].as_array().is_none_or(Vec::is_empty),
+                    "process limit",
+                    host["PidsLimit"].as_u64() == Some(if guard { GUARD_PIDS_LIMIT } else { 256 }),
                 ),
                 ("host aliases", c["HostsPath"] == ""),
                 ("restart policy", host["RestartPolicy"]["Name"] == "no"),
@@ -534,6 +811,77 @@ impl Controller {
                     format!(
                         "The effective {name} restriction does not match the sandbox. Startup was rejected."
                     ),
+                ));
+            }
+            // Capabilities: the guard keeps exactly CAP_NET_ADMIN and nothing
+            // else; the harness must have no capabilities at all.
+            let expected_caps = if guard {
+                "0000000000001000" // CAP_NET_ADMIN (capability 12)
+            } else {
+                "0000000000000000"
+            };
+            let process_status = self
+                .runner()?
+                .podman(&["exec", &name, "cat", "/proc/self/status"], 30)
+                .await?;
+            let process_status = String::from_utf8_lossy(&process_status);
+            for field in ["CapInh:", "CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"] {
+                if !process_status.lines().any(|line| {
+                    line.strip_prefix(field).is_some_and(|v| {
+                        v.trim() == expected_caps || (!guard && v.trim() == "0000000000000000")
+                    })
+                }) {
+                    return Err(Error::new(
+                        "isolation",
+                        "The effective container capabilities do not match the sandbox role. Startup was rejected.",
+                    ));
+                }
+            }
+            // Additional capabilities beyond the role expectation fail closed.
+            let added = host["CapAdd"].as_array();
+            if guard {
+                if added.is_none_or(|caps| caps.len() != 1 || caps[0] != "CAP_NET_ADMIN") {
+                    return Err(Error::new(
+                        "isolation",
+                        "The guard has capabilities other than CAP_NET_ADMIN. Startup was rejected.",
+                    ));
+                }
+            } else if added.is_some_and(|caps| !caps.is_empty()) {
+                return Err(Error::new(
+                    "isolation",
+                    "A sandbox container gained additional capabilities. Startup was rejected.",
+                ));
+            }
+            // Exactly one app-owned network attachment; no host, pasta,
+            // slirp or implicit default network. The harness shares the
+            // guard's namespace, which Podman reports as the same single
+            // attachment; its mode must reference the guard container.
+            let networks = c["NetworkSettings"]["Networks"]
+                .as_object()
+                .ok_or_else(|| Error::new("isolation", "Cannot inspect network attachments."))?;
+            let expected_attachment = format!("{}-net", self.project());
+            if networks.len() != 1
+                || networks
+                    .iter()
+                    .any(|(id, attachment)| id != &expected_attachment || attachment.is_null())
+            {
+                return Err(Error::new(
+                    "isolation",
+                    "A container is attached to an unexpected network. Startup was rejected.",
+                ));
+            }
+            let mode = host["NetworkMode"].as_str().unwrap_or_default();
+            if guard {
+                if mode != "bridge" && mode != expected_attachment {
+                    return Err(Error::new(
+                        "isolation",
+                        "The guard is not on the default isolated bridge. Startup was rejected.",
+                    ));
+                }
+            } else if !mode.starts_with("container:") {
+                return Err(Error::new(
+                    "isolation",
+                    "The harness does not share the guard network namespace. Startup was rejected.",
                 ));
             }
             let network_sysctls = self
@@ -558,32 +906,34 @@ impl Controller {
             let security = host["SecurityOpt"].as_array().ok_or_else(|| {
                 Error::new("isolation", "Container security options are missing.")
             })?;
-            let process_status = self
-                .runner()?
-                .podman(&["exec", &name, "cat", "/proc/self/status"], 30)
-                .await?;
-            let process_status = String::from_utf8_lossy(&process_status);
-            for field in ["CapInh:", "CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"] {
-                if !process_status.lines().any(|line| {
-                    line.strip_prefix(field)
-                        .is_some_and(|v| v.trim() == "0000000000000000")
-                }) {
-                    return Err(Error::new(
-                        "isolation",
-                        "The effective container capabilities are not empty. Startup was rejected.",
-                    ));
-                }
-            }
+            let field = "no-new-privileges";
             if !security.iter().any(|v| {
                 v.as_str()
-                    .is_some_and(|s| s == "no-new-privileges" || s == "no-new-privileges=true")
+                    .is_some_and(|s| s == field || s == format!("{field}=true"))
             }) {
                 return Err(Error::new(
                     "isolation",
                     "Privilege escalation protection is missing.",
                 ));
             }
-            if service == "harness" {
+            if guard {
+                // Exactly one namespace: the harness must share the guard's.
+                let guard_ns = self
+                    .runner()?
+                    .podman(&["exec", &name, "readlink", "/proc/1/ns/net"], 30)
+                    .await?;
+                let harness = format!("{}-harness", self.project());
+                let harness_ns = self
+                    .runner()?
+                    .podman(&["exec", &harness, "readlink", "/proc/1/ns/net"], 30)
+                    .await?;
+                if guard_ns != harness_ns || guard_ns.is_empty() {
+                    return Err(Error::new(
+                        "isolation",
+                        "The harness does not share the guard network namespace. Startup was rejected.",
+                    ));
+                }
+                // The UI port belongs to the guard and binds only 127.0.0.1.
                 let ports = host["PortBindings"]["8080/tcp"].as_array().ok_or_else(|| {
                     Error::new("isolation", "The UI loopback binding is missing.")
                 })?;
@@ -599,20 +949,95 @@ impl Controller {
                         "The UI is not bound to the selected loopback port.",
                     ));
                 }
+            } else {
+                if host["PortBindings"]
+                    .as_object()
+                    .is_some_and(|m| !m.is_empty())
+                {
+                    return Err(Error::new(
+                        "isolation",
+                        "The harness published a port outside the guard. Startup was rejected.",
+                    ));
+                }
             }
             let mounts = c["Mounts"]
                 .as_array()
                 .ok_or_else(|| Error::new("isolation", "Cannot inspect container mounts."))?;
-            if mounts.iter().any(|m| {
-                m["Type"] == "bind"
-                    || m["Type"] == "volume"
-                        && (m["Name"] != self.volume() || m["Destination"] != "/home/dshuser/data")
-            }) {
+            // Exactly one persistent volume mount at the session path for the
+            // harness, plus at most the user's own /data bind mount when
+            // configured. The guard has no persistent storage. Every other
+            // mount type fails closed.
+            let data = self.settings.data_mount.as_deref();
+            let expected_binds = usize::from(!guard && data.is_some());
+            let binds = mounts
+                .iter()
+                .filter(|m| m["Type"] == "bind")
+                .collect::<Vec<_>>();
+            if binds.len() != expected_binds {
                 return Err(Error::new(
                     "isolation",
-                    "The container has an unexpected persistent or host mount.",
+                    "The container has an unexpected host mount.",
                 ));
             }
+            if guard {
+                if !mounts.is_empty() {
+                    return Err(Error::new(
+                        "isolation",
+                        "The guard has persistent storage. Startup was rejected.",
+                    ));
+                }
+            } else if mounts.iter().filter(|m| m["Type"] == "volume").count() != 1
+                || mounts.iter().any(|m| {
+                    m["Type"] == "volume"
+                        && (m["Name"] != self.volume() || m["Destination"] != "/home/dshuser/data")
+                })
+                || binds
+                    .iter()
+                    .any(|m| m["Destination"] != "/data" || m["Source"].as_str() != data)
+            {
+                return Err(Error::new(
+                    "isolation",
+                    "The container has an unexpected persistent mount.",
+                ));
+            }
+        }
+        // The guard firewall must be the exact compiled policy: the self-check
+        // reports the digest of the rules it actually installed, and a
+        // health status alone is never sufficient evidence.
+        let policy = compose::validate_policy(&self.settings.network_policy, Some(subnet))?;
+        let firewall = firewall::compile(&policy, subnet)?;
+        let guard = format!("{}-guard", self.project());
+        let report = self
+            .runner()?
+            .podman(
+                &[
+                    "exec",
+                    &guard,
+                    "python3",
+                    "/opt/dsh-guard/guard.py",
+                    "--self-check",
+                    firewall.document(),
+                ],
+                30,
+            )
+            .await
+            .map_err(|_| {
+                Error::new(
+                    "isolation",
+                    "The guard firewall self-check failed. Startup was rejected; enforcement is not verifiable.",
+                )
+            })?;
+        let report: serde_json::Value = serde_json::from_slice(&report).map_err(|_| {
+            Error::new(
+                "isolation",
+                "The guard returned a malformed self-check report. Startup was rejected.",
+            )
+        })?;
+        if report["verified"] != true || report["digest"].as_str() != Some(firewall.digest()) {
+            return Err(Error::new(
+                "isolation",
+                "The installed firewall rules do not match the desired policy. Startup was rejected.",
+            ));
         }
         let network = self
             .runner()?
@@ -620,13 +1045,8 @@ impl Controller {
             .await?;
         if network[0]["ipv6_enabled"] != false
             || network[0]["labels"][compose::OWNER_LABEL] != self.settings.owner
-            || network[0]["subnets"][0]["subnet"]
-                != format!(
-                    "10.89.{}.0/24",
-                    self.settings.subnet.expect("selected subnet")
-                )
-            || network[0]["subnets"][0]["gateway"]
-                != format!("10.89.{}.1", self.settings.subnet.expect("selected subnet"))
+            || network[0]["subnets"][0]["subnet"] != format!("10.89.{subnet}.0/24")
+            || network[0]["subnets"][0]["gateway"] != format!("10.89.{subnet}.1")
         {
             return Err(Error::new(
                 "isolation",
@@ -641,9 +1061,7 @@ impl Controller {
         })?;
         // Effective routes are re-derived from the desired policy and compared
         // to the canonical expected set: exact count, blackholes preserved,
-        // and every allowed host routed through the selected gateway.
-        let policy = compose::validate_policy(&self.settings.network_policy, self.settings.subnet)?;
-        let subnet = self.settings.subnet.expect("selected subnet");
+        // and every allowed address routed through the selected gateway.
         let gateway = format!("10.89.{subnet}.1");
         let expected = compose::expected_routes(&policy, subnet);
         if routes.len() != expected.len() {
@@ -1000,6 +1418,12 @@ impl Controller {
         Ok(())
     }
 }
+fn current_unix_nanos() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
 /// Preserve staged readiness across repeated metadata checks until activation.
 pub fn update_state(settings: &Settings) -> &'static str {
     if settings.ready.is_some() {
@@ -1069,4 +1493,104 @@ pub fn overlaps(cidr: &str, octet: u8) -> bool {
         u32::MAX << (32 - smaller)
     };
     (u32::from(ip) & mask & shared) == (candidate & shared)
+}
+
+/// True when a pending update transaction (ready release, or a rolled-back
+/// sequence) is in flight. Such transactions own the stored release and must
+/// never be displaced by packaging decisions.
+pub fn pending_transaction(settings: &Settings) -> bool {
+    settings.ready.is_some() || settings.failed_sequence.is_some()
+}
+/// True when startup should read the packaged release manifest: a first start
+/// adopts the packaged bundle unconditionally; a development build re-reads it
+/// on every start unless a transaction is in flight. A production build never
+/// re-reads it once a release is stored.
+pub fn consult_packaged(active: Option<&Release>, development: bool, pending: bool) -> bool {
+    active.is_none() || (development && !pending)
+}
+/// True when the packaged release differs from the stored active release.
+/// The comparison uses deterministic JSON serialization; the release stores
+/// its maps in sorted order.
+pub fn changed_release(stored: Option<&Release>, packaged: &Release) -> bool {
+    stored.is_none_or(|release| {
+        serde_json::to_string(release).unwrap_or_else(|_| String::new())
+            != serde_json::to_string(packaged).unwrap_or_default()
+    })
+}
+#[cfg(test)]
+mod tests {
+    use super::{changed_release, consult_packaged, pending_transaction};
+    use crate::{
+        manifest::{Image, Release},
+        storage::Settings,
+    };
+    use std::collections::BTreeMap;
+    fn image(digest: u8) -> Image {
+        Image {
+            registry: format!(
+                "ghcr.io/example/app@sha256:{}",
+                digest.to_string().repeat(64)
+            ),
+            config_digest: format!("sha256:{}", digest.to_string().repeat(64)),
+            archive: "app.tar".into(),
+            bytes: 1,
+            sha256: format!("{digest:02x}"),
+        }
+    }
+    fn release(version: &str, sequence: u64) -> Release {
+        Release {
+            schema: 1,
+            sequence,
+            version: version.into(),
+            desktop: ">=0.1.0".into(),
+            platform: "linux/arm64".into(),
+            compose: "services: {}\n".into(),
+            compose_sha256: crate::manifest::hash(b"services: {}\n"),
+            services: BTreeMap::from([("app".into(), "app".into())]),
+            images: BTreeMap::from([("app".into(), image(1))]),
+        }
+    }
+    #[test]
+    fn first_start_always_adopts_the_packaged_release() {
+        assert!(consult_packaged(None, false, false));
+        assert!(consult_packaged(None, true, true));
+    }
+    #[test]
+    fn production_keeps_the_stored_release_when_startup_consults_packaged() {
+        let stored = release("1-0-0", 1);
+        assert!(!consult_packaged(Some(&stored), false, false));
+    }
+    #[test]
+    fn development_consults_packaged_on_every_start() {
+        let stored = release("1-0-0", 1);
+        assert!(consult_packaged(Some(&stored), true, false));
+    }
+    #[test]
+    fn development_never_displaces_a_pending_update_transaction() {
+        let stored = release("1-0-0", 1);
+        assert!(!consult_packaged(Some(&stored), true, true));
+    }
+    #[test]
+    fn a_changed_packaged_release_replaces_the_stored_one() {
+        let stored = release("1-0-0", 1);
+        let packaged = release("development", 2);
+        let identical = release("1-0-0", 1);
+        assert!(changed_release(Some(&stored), &packaged));
+        assert!(!changed_release(Some(&stored), &identical));
+        assert!(changed_release(None, &packaged));
+    }
+    #[test]
+    fn update_transactions_take_priority_over_packaging() {
+        assert!(!pending_transaction(&Settings::default()));
+        let ready = Settings {
+            ready: Some(release("development", 2)),
+            ..Settings::default()
+        };
+        assert!(pending_transaction(&ready));
+        let rolled_back = Settings {
+            failed_sequence: Some(3),
+            ..Settings::default()
+        };
+        assert!(pending_transaction(&rolled_back));
+    }
 }

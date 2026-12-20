@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 
 fn release() -> Release {
     let compose = include_str!("../../../resources/source-compose.yml").to_owned();
+    // The guard is a distinct image with its own digest; it never serves the
+    // product UI itself.
     Release {
         schema: 1,
         sequence: 2,
@@ -19,17 +21,32 @@ fn release() -> Release {
         platform: "linux/arm64".into(),
         compose_sha256: manifest::hash(compose.as_bytes()),
         compose,
-        services: BTreeMap::from([("harness".into(), "harness".into())]),
-        images: BTreeMap::from([(
-            "harness".into(),
-            Image {
-                registry: format!("ghcr.io/example/harness@sha256:{}", "1".repeat(64)),
-                config_digest: format!("sha256:{}", "2".repeat(64)),
-                archive: "harness.tar".into(),
-                bytes: 4,
-                sha256: manifest::hash(b"test"),
-            },
-        )]),
+        services: BTreeMap::from([
+            ("guard".into(), "guard".into()),
+            ("harness".into(), "harness".into()),
+        ]),
+        images: BTreeMap::from([
+            (
+                "guard".into(),
+                Image {
+                    registry: format!("ghcr.io/example/guard@sha256:{}", "7".repeat(64)),
+                    config_digest: format!("sha256:{}", "7".repeat(64)),
+                    archive: "guard.tar".into(),
+                    bytes: 3,
+                    sha256: manifest::hash(b"guard"),
+                },
+            ),
+            (
+                "harness".into(),
+                Image {
+                    registry: format!("ghcr.io/example/harness@sha256:{}", "1".repeat(64)),
+                    config_digest: format!("sha256:{}", "2".repeat(64)),
+                    archive: "harness.tar".into(),
+                    bytes: 4,
+                    sha256: manifest::hash(b"test"),
+                },
+            ),
+        ]),
     }
 }
 fn architecture_releases() -> Vec<Release> {
@@ -71,6 +88,7 @@ fn desktop_compose_preserves_restrictions_and_owns_resources() {
         34567,
         219,
         &compose::NetworkPolicy::default(),
+        None,
     )
     .unwrap();
     let actual: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated).unwrap();
@@ -91,9 +109,52 @@ fn desktop_compose_preserves_restrictions_and_owns_resources() {
     }
     assert!(service.get("build").is_none());
     assert!(service.get("environment").is_none());
-    assert_eq!(service["ports"][0].as_str(), Some("127.0.0.1:34567:8080"));
+    // The harness shares the guard namespace: no publication, no attachment.
+    assert!(service.get("ports").is_none());
+    assert_eq!(service["network_mode"].as_str(), Some("service:guard"));
     assert_eq!(service["pull_policy"].as_str(), Some("never"));
     assert!(service.get("restart").is_none());
+    // The guard owns the loopback publication and the policy command.
+    let guard = &actual["services"]["guard"];
+    assert_eq!(guard["ports"][0].as_str(), Some("127.0.0.1:34567:8080"));
+    assert_eq!(guard["cap_add"][0].as_str(), Some("NET_ADMIN"));
+    assert!(guard.get("network_mode").is_none());
+    assert_eq!(
+        guard["container_name"].as_str(),
+        Some("dsh-desktop-test-owner-guard")
+    );
+    let command: Vec<&str> = guard["command"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|part| part.as_str().unwrap())
+        .collect();
+    assert_eq!(command[0], "python3");
+    assert_eq!(command[1], "/opt/dsh-guard/guard.py");
+    // The policy document is the last argv element and names no labels.
+    let document = command.last().copied().unwrap_or_default();
+    let doc: serde_json::Value = serde_json::from_str(document).unwrap();
+    assert_eq!(
+        doc["version"].as_u64(),
+        Some(sandbox_controller::firewall::GUARD_POLICY_VERSION as u64)
+    );
+    assert_eq!(
+        doc["uiPort"].as_u64(),
+        Some(sandbox_controller::firewall::PRODUCT_UI_PORT as u64)
+    );
+    // The guard healthcheck is the digest self-check on the same document.
+    let check: Vec<&str> = guard["healthcheck"]["test"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|part| part.as_str().unwrap())
+        .collect();
+    assert_eq!(check[0], "CMD");
+    assert_eq!(check[1], "python3");
+    assert_eq!(check[2], "/opt/dsh-guard/guard.py");
+    assert_eq!(check[3], "--self-check");
+    assert_eq!(check[4], document);
+    assert_eq!(guard["healthcheck"]["retries"].as_u64(), Some(24));
     assert_eq!(
         actual["networks"]["default"]["name"].as_str(),
         Some("dsh-desktop-test-owner-net")
@@ -116,12 +177,15 @@ fn desktop_compose_preserves_restrictions_and_owns_resources() {
     // exceptions in addition to the protected baseline.
     let policy = compose::NetworkPolicy {
         additional_blocks: vec!["172.20.0.0/16".into()],
-        allowed_hosts: vec![compose::AllowedHost {
+        allowed_endpoints: vec![compose::AllowedEndpoint {
             address: "192.168.1.64/32".into(),
+            protocol: compose::Protocol::Tcp,
+            ports: vec![443],
             label: Some("Printers".into()),
         }],
+        cgnat_endpoints: vec![],
     };
-    let generated = compose::prepare(&r, "test-owner", 34567, 219, &policy).unwrap();
+    let generated = compose::prepare(&r, "test-owner", 34567, 219, &policy, None).unwrap();
     let actual: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated).unwrap();
     let rendered: Vec<Option<&str>> = actual["networks"]["default"]["x-podman.routes"]
         .as_sequence()
@@ -151,7 +215,8 @@ fn desktop_compose_preserves_restrictions_and_owns_resources() {
             "test-owner",
             34567,
             219,
-            &compose::NetworkPolicy::default()
+            &compose::NetworkPolicy::default(),
+            None,
         )
         .is_err()
     );
@@ -165,7 +230,8 @@ fn desktop_compose_preserves_restrictions_and_owns_resources() {
             "test-owner",
             34567,
             219,
-            &compose::NetworkPolicy::default()
+            &compose::NetworkPolicy::default(),
+            None,
         )
         .is_err()
     );
@@ -180,7 +246,8 @@ fn desktop_compose_preserves_restrictions_and_owns_resources() {
             "test-owner",
             34567,
             219,
-            &compose::NetworkPolicy::default()
+            &compose::NetworkPolicy::default(),
+            None,
         )
         .is_err()
     );
@@ -348,7 +415,7 @@ fn inspected_routes_must_exactly_match_the_rendered_egress_policy() {
     {
         let policy = compose::NetworkPolicy {
             additional_blocks: vec!["172.20.0.0/16".into()],
-            allowed_hosts: vec![],
+            ..compose::NetworkPolicy::default()
         };
         let mut routes = routes.clone();
         routes.push(json!({
@@ -359,10 +426,13 @@ fn inspected_routes_must_exactly_match_the_rendered_egress_policy() {
         // Remove one route: the network no longer implements the policy.
         routes.pop();
         assert!(!routes_match_policy(&json!(routes), &policy, 219));
-        // An allowed host must point at the selected subnet's gateway.
+        // An allowed endpoint address must point at the selected subnet's
+        // gateway; the port scope lives in the guard firewall, not here.
         let policy = compose::NetworkPolicy {
-            allowed_hosts: vec![compose::AllowedHost {
+            allowed_endpoints: vec![compose::AllowedEndpoint {
                 address: "192.168.1.64/32".into(),
+                protocol: compose::Protocol::Tcp,
+                ports: vec![443],
                 label: None,
             }],
             ..compose::NetworkPolicy::default()
@@ -397,25 +467,44 @@ fn policy_validation_canonicalizes_bounds_and_rejects_bad_entries() {
     let ok = compose::validate_policy(
         &compose::NetworkPolicy {
             additional_blocks: vec!["172.31.7.0/24".into(), "172.31.7.0/24".into()],
-            allowed_hosts: vec![
-                compose::AllowedHost {
+            allowed_endpoints: vec![
+                compose::AllowedEndpoint {
                     address: "192.168.42.7".into(),
+                    protocol: compose::Protocol::Tcp,
+                    ports: vec![8443, 443],
                     label: Some(" Office printer ".into()),
                 },
-                compose::AllowedHost {
+                compose::AllowedEndpoint {
                     address: "192.168.42.7/32".into(),
+                    protocol: compose::Protocol::Tcp,
+                    ports: vec![443, 8443],
+                    label: None,
+                },
+                // A same-address, different-protocol entry is a distinct tuple.
+                compose::AllowedEndpoint {
+                    address: "192.168.42.7".into(),
+                    protocol: compose::Protocol::Udp,
+                    ports: vec![443],
                     label: None,
                 },
             ],
+            cgnat_endpoints: vec![],
         },
         Some(219),
     )
     .unwrap();
-    // Canonical CIDRs, deduplicated; bare IPv4 becomes /32; labels trimmed.
+    // Canonical CIDRs deduplicated; bare IPv4 becomes /32; labels trimmed;
+    // ports sorted; identical address/protocol/port tuples collapse to one.
     assert_eq!(ok.additional_blocks, vec!["172.31.7.0/24".to_owned()]);
-    assert_eq!(ok.allowed_hosts.len(), 1);
-    assert_eq!(ok.allowed_hosts[0].address, "192.168.42.7/32");
-    assert_eq!(ok.allowed_hosts[0].label.as_deref(), Some("Office printer"));
+    assert_eq!(ok.allowed_endpoints.len(), 2);
+    assert_eq!(ok.allowed_endpoints[0].address, "192.168.42.7/32");
+    assert_eq!(ok.allowed_endpoints[0].ports, vec![443, 8443]);
+    assert_eq!(
+        ok.allowed_endpoints[0].label.as_deref(),
+        Some("Office printer")
+    );
+    assert_eq!(ok.allowed_endpoints[1].protocol, compose::Protocol::Udp);
+    assert_eq!(ok.allowed_endpoints[1].ports, vec![443]);
 
     // Non-canonical CIDRs, host bits, bad prefixes and junk are rejected.
     for block in [
@@ -438,6 +527,12 @@ fn policy_validation_canonicalizes_bounds_and_rejects_bad_entries() {
         );
     }
     // Only /32 host routes, only IPv4; hostnames are never addresses.
+    let endpoint = |address: &str| compose::AllowedEndpoint {
+        address: address.into(),
+        protocol: compose::Protocol::Tcp,
+        ports: vec![443],
+        label: None,
+    };
     for host in [
         "printer.local",
         "[2001:db8::1]",
@@ -447,25 +542,58 @@ fn policy_validation_canonicalizes_bounds_and_rejects_bad_entries() {
         "224.0.0.1",
         "255.255.255.255",
         "169.254.10.1",
+        "8.8.8.8",
         "100.70.1.1",
         "100.127.0.1",
         "10.89.219.5",
     ] {
         let bad = compose::NetworkPolicy {
-            allowed_hosts: vec![compose::AllowedHost {
-                address: host.into(),
-                label: None,
-            }],
+            allowed_endpoints: vec![endpoint(host)],
             ..compose::NetworkPolicy::default()
         };
         assert!(compose::validate_policy(&bad, Some(219)).is_err(), "{host}");
     }
-    // With no subnet selected, the whole app range stays off the allowlist.
+    // Exact ports only: an empty port list and oversized lists are refused.
+    let bad = compose::NetworkPolicy {
+        allowed_endpoints: vec![compose::AllowedEndpoint {
+            address: "192.168.1.9".into(),
+            protocol: compose::Protocol::Tcp,
+            ports: vec![],
+            label: None,
+        }],
+        ..compose::NetworkPolicy::default()
+    };
+    assert!(compose::validate_policy(&bad, Some(219)).is_err());
+    let many_ports: Vec<u16> = (1..=(compose::PORTS_PER_ENDPOINT_LIMIT as u16 + 1)).collect();
+    let bad = compose::NetworkPolicy {
+        allowed_endpoints: vec![compose::AllowedEndpoint {
+            address: "192.168.1.9".into(),
+            protocol: compose::Protocol::Tcp,
+            ports: many_ports,
+            label: None,
+        }],
+        ..compose::NetworkPolicy::default()
+    };
+    assert!(compose::validate_policy(&bad, Some(219)).is_err());
+    // Port 0 is not a service.
+    let bad = compose::NetworkPolicy {
+        allowed_endpoints: vec![compose::AllowedEndpoint {
+            address: "192.168.1.9".into(),
+            protocol: compose::Protocol::Tcp,
+            ports: vec![0, 443],
+            label: None,
+        }],
+        ..compose::NetworkPolicy::default()
+    };
+    assert!(compose::validate_policy(&bad, Some(219)).is_err());
+    // With no subnet selected, the whole app range stays off the exceptions.
     assert!(
         compose::validate_policy(
             &compose::NetworkPolicy {
-                allowed_hosts: vec![compose::AllowedHost {
+                allowed_endpoints: vec![compose::AllowedEndpoint {
                     address: "10.89.220.5/32".into(),
+                    protocol: compose::Protocol::Tcp,
+                    ports: vec![443],
                     label: None,
                 }],
                 ..compose::NetworkPolicy::default()
@@ -475,7 +603,7 @@ fn policy_validation_canonicalizes_bounds_and_rejects_bad_entries() {
         .is_err()
     );
 
-    // Bounds stay small so a settings file cannot inflate the rendered compose.
+    // Bounds stay small so a settings file cannot inflate the ruleset.
     let many_blocks: Vec<String> = (0..(compose::ADDITIONAL_BLOCK_LIMIT + 1))
         .map(|i| format!("172.31.{i}.0/24"))
         .collect();
@@ -489,16 +617,18 @@ fn policy_validation_canonicalizes_bounds_and_rejects_bad_entries() {
         )
         .is_err()
     );
-    let many_hosts: Vec<compose::AllowedHost> = (0..(compose::ALLOWED_HOST_LIMIT + 1))
-        .map(|i| compose::AllowedHost {
+    let many_endpoints: Vec<compose::AllowedEndpoint> = (0..(compose::ENDPOINT_LIMIT + 1))
+        .map(|i| compose::AllowedEndpoint {
             address: format!("192.168.{i}.1/32"),
+            protocol: compose::Protocol::Tcp,
+            ports: vec![443],
             label: None,
         })
         .collect();
     assert!(
         compose::validate_policy(
             &compose::NetworkPolicy {
-                allowed_hosts: many_hosts,
+                allowed_endpoints: many_endpoints,
                 ..compose::NetworkPolicy::default()
             },
             Some(219)
@@ -507,8 +637,10 @@ fn policy_validation_canonicalizes_bounds_and_rejects_bad_entries() {
     );
     let long_label = "x".repeat(compose::LABEL_LIMIT + 1);
     let bad = compose::NetworkPolicy {
-        allowed_hosts: vec![compose::AllowedHost {
+        allowed_endpoints: vec![compose::AllowedEndpoint {
             address: "192.168.1.9/32".into(),
+            protocol: compose::Protocol::Tcp,
+            ports: vec![443],
             label: Some(long_label),
         }],
         ..compose::NetworkPolicy::default()
@@ -517,7 +649,7 @@ fn policy_validation_canonicalizes_bounds_and_rejects_bad_entries() {
 
     // Unknown settings fields never slip through.
     let raw: serde_json::Value = serde_json::from_str(
-        r#"{"additional_blocks": [], "allowed_hosts": [], "exceptions": ["10.0.0.1/32"]}"#,
+        r#"{"additional_blocks": [], "allowed_endpoints": [], "exceptions": ["10.0.0.1/32"]}"#,
     )
     .unwrap();
     assert!(serde_json::from_value::<compose::NetworkPolicy>(raw).is_err());
@@ -558,9 +690,15 @@ fn cache_budget_counts_shared_images_once_across_releases() {
     let mut next = previous.clone();
     next.sequence += 1;
     next.version = "release-3".into();
-    assert_eq!(sandbox_controller::images::budget(&next, &settings), (4, 4));
+    // guard is 3 bytes and harness 4 bytes: one coherent release is 7 bytes,
+    // and no identity is shared yet.
+    assert_eq!(sandbox_controller::images::budget(&next, &settings), (7, 7));
     next.images.get_mut("harness").unwrap().config_digest = format!("sha256:{}", "3".repeat(64));
-    assert_eq!(sandbox_controller::images::budget(&next, &settings), (4, 8));
+    // The refreshed harness adds a distinct digest; the guard is shared once.
+    assert_eq!(
+        sandbox_controller::images::budget(&next, &settings),
+        (7, 11)
+    );
 }
 
 #[test]
@@ -590,4 +728,372 @@ fn repeated_update_checks_preserve_staged_readiness_until_activation() {
         sandbox_controller::lifecycle::update_state(&settings),
         "current"
     );
+}
+
+#[test]
+fn data_mount_renders_one_bind_and_refuses_dangerous_paths() {
+    let r = release();
+    let dir = tempfile::tempdir().unwrap();
+    let generated = compose::prepare(
+        &r,
+        "test-owner",
+        34567,
+        219,
+        &compose::NetworkPolicy::default(),
+        Some(dir.path()),
+    )
+    .unwrap();
+    let actual: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated).unwrap();
+    let volumes = actual["services"]["harness"]["volumes"]
+        .as_sequence()
+        .unwrap();
+    // The session volume is always kept; the user's folder is appended at /data.
+    assert_eq!(volumes.len(), 2);
+    assert_eq!(
+        volumes[0].as_str(),
+        Some("deepseek-harness-dev-data:/home/dshuser/data")
+    );
+    let expected_mount = format!("{}:/data:rw", dir.path().display());
+    assert_eq!(volumes[1].as_str(), Some(expected_mount.as_str()));
+    // Without a mount the compose stays exactly as the source defines it.
+    let plain = compose::prepare(
+        &r,
+        "test-owner",
+        34567,
+        219,
+        &compose::NetworkPolicy::default(),
+        None,
+    )
+    .unwrap();
+    let volumes = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&plain).unwrap()["services"]["harness"]["volumes"]
+        .as_sequence()
+        .unwrap()
+        .clone();
+    assert_eq!(volumes.len(), 1);
+
+    let protected = vec![dir.path().join("data").clone()];
+    // Relative paths, missing folders and the filesystem root are refused.
+    assert!(compose::validate_data_mount("relative", &protected).is_err());
+    assert!(compose::validate_data_mount("/definitely/missing/9f3a", &protected).is_err());
+    assert!(compose::validate_data_mount("/", &protected).is_err());
+    // Application data folders can never shadow the installation itself.
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    assert!(
+        compose::validate_data_mount(&dir.path().join("data").to_string_lossy(), &protected)
+            .is_err()
+    );
+    // A valid existing directory canonicalizes successfully.
+    assert!(compose::validate_data_mount(&dir.path().to_string_lossy(), &protected).is_ok());
+}
+
+#[test]
+fn log_redaction_never_carries_startup_tokens() {
+    use sandbox_controller::lifecycle::{LogLine, redact};
+    assert_eq!(
+        redact("dsh web: http://127.0.0.1:8080/?token=supersecret123_ab-CD ready"),
+        "dsh web: http://127.0.0.1:8080/?token=[redacted] ready"
+    );
+    assert_eq!(redact("plain line, no secrets"), "plain line, no secrets");
+    // Multiple occurrences in one line are all redacted.
+    assert_eq!(
+        redact("a token=aaaabbbbccccdddd token=eeeeffffgggg hhhh"),
+        "a token=[redacted] token=[redacted] hhhh"
+    );
+    let line = LogLine {
+        source: "container",
+        line: redact("token=zzzz1234567890abcd"),
+    };
+    assert_eq!(line.line, "token=[redacted]");
+}
+
+#[test]
+fn cgnat_endpoints_route_one_specific_override_per_address() {
+    let r = release();
+    let policy = compose::validate_policy(
+        &compose::NetworkPolicy {
+            cgnat_endpoints: vec![
+                compose::AllowedEndpoint {
+                    address: "100.68.97.86".into(),
+                    protocol: compose::Protocol::Tcp,
+                    ports: vec![443],
+                    label: Some("Model host".into()),
+                },
+                compose::AllowedEndpoint {
+                    address: "100.68.97.86/32".into(),
+                    protocol: compose::Protocol::Udp,
+                    ports: vec![443],
+                    label: None,
+                },
+            ],
+            ..compose::NetworkPolicy::default()
+        },
+        Some(219),
+    )
+    .unwrap();
+    // Canonicalized addresses, protocol-scoped entries preserved separately.
+    assert_eq!(policy.cgnat_endpoints.len(), 2);
+    assert_eq!(policy.cgnat_endpoints[0].address, "100.68.97.86/32");
+    // The protected /10 blackhole survives; the firewall restricts the /32
+    // route to the listed services, and the route override stays per address.
+    let generated = compose::prepare(&r, "test-owner", 34567, 219, &policy, None).unwrap();
+    let actual: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated).unwrap();
+    let routes: Vec<String> = actual["networks"]["default"]["x-podman.routes"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|route| route.as_str().unwrap().to_owned())
+        .collect();
+    assert!(routes.contains(&"100.64.0.0/10,blackhole".to_owned()));
+    assert_eq!(
+        routes.last().map(String::as_str),
+        Some("100.68.97.86/32,10.89.219.1")
+    );
+    // One address, two protocols: a single /32 route override, not two.
+    assert_eq!(
+        routes
+            .iter()
+            .filter(|route| route.starts_with("100.68.97.86/32"))
+            .count(),
+        1
+    );
+    let inspected = serde_json::json!([
+        { "routes": routes.iter().map(|route| {
+            let (destination, gateway) = route.split_once(',').unwrap();
+            serde_json::json!({ "destination": destination, "gateway": gateway })
+        }).collect::<Vec<_>>() }
+    ]);
+    assert!(routes_match_policy(&inspected[0]["routes"], &policy, 219));
+}
+
+#[test]
+fn cgnat_endpoint_list_stays_bounded_and_channel_separated() {
+    let endpoint = |address: &str| compose::AllowedEndpoint {
+        address: address.into(),
+        protocol: compose::Protocol::Tcp,
+        ports: vec![443],
+        label: None,
+    };
+    // A CGNAT address may never re-enter the ordinary allowlist.
+    let bad = compose::NetworkPolicy {
+        allowed_endpoints: vec![endpoint("100.68.97.86/32")],
+        ..compose::NetworkPolicy::default()
+    };
+    assert!(compose::validate_policy(&bad, Some(219)).is_err());
+    // The shared channel only accepts CGNAT addresses.
+    let bad = compose::NetworkPolicy {
+        cgnat_endpoints: vec![endpoint("192.168.1.9/32")],
+        ..compose::NetworkPolicy::default()
+    };
+    assert!(compose::validate_policy(&bad, Some(219)).is_err());
+    // The bound is enforced.
+    let too_many: Vec<compose::AllowedEndpoint> = (0..(compose::CGNAT_ENDPOINT_LIMIT + 1))
+        .map(|i| endpoint(&format!("100.68.97.{i}/32")))
+        .collect();
+    let bad = compose::NetworkPolicy {
+        cgnat_endpoints: too_many,
+        ..compose::NetworkPolicy::default()
+    };
+    assert!(compose::validate_policy(&bad, Some(219)).is_err());
+    // Exactly at the bound passes.
+    let at_bound: Vec<compose::AllowedEndpoint> = (0..compose::CGNAT_ENDPOINT_LIMIT)
+        .map(|i| endpoint(&format!("100.68.97.{i}/32")))
+        .collect();
+    let ok = compose::validate_policy(
+        &compose::NetworkPolicy {
+            cgnat_endpoints: at_bound,
+            ..compose::NetworkPolicy::default()
+        },
+        Some(219),
+    )
+    .unwrap();
+    assert_eq!(ok.cgnat_endpoints.len(), compose::CGNAT_ENDPOINT_LIMIT);
+}
+
+#[test]
+fn firewall_document_is_canonical_ordering_and_strict() {
+    use sandbox_controller::firewall;
+    // Two input orders must compile to the exact same document and digest.
+    let first = compose::validate_policy(
+        &compose::NetworkPolicy {
+            additional_blocks: vec!["172.20.0.0/16".into()],
+            allowed_endpoints: vec![
+                compose::AllowedEndpoint {
+                    address: "192.168.1.50".into(),
+                    protocol: compose::Protocol::Tcp,
+                    ports: vec![443, 8443],
+                    label: Some("UI only".into()),
+                },
+                compose::AllowedEndpoint {
+                    address: "10.1.2.3".into(),
+                    protocol: compose::Protocol::Udp,
+                    ports: vec![53],
+                    label: None,
+                },
+            ],
+            cgnat_endpoints: vec![],
+        },
+        Some(219),
+    )
+    .unwrap();
+    // The same validated content in a different list order. Ports arrive
+    // sorted because validate_policy canonicalizes them before compilation.
+    let second = compose::NetworkPolicy {
+        additional_blocks: vec!["172.20.0.0/16".into()],
+        allowed_endpoints: vec![
+            compose::AllowedEndpoint {
+                address: "10.1.2.3".into(),
+                protocol: compose::Protocol::Udp,
+                ports: vec![53],
+                label: None,
+            },
+            compose::AllowedEndpoint {
+                address: "192.168.1.50".into(),
+                protocol: compose::Protocol::Tcp,
+                ports: vec![443, 8443],
+                label: Some("Other label".into()),
+            },
+        ],
+        cgnat_endpoints: vec![],
+    };
+    let a = firewall::compile(&first, 219).unwrap();
+    let b = firewall::compile(&second, 219).unwrap();
+    assert_eq!(a.digest(), b.digest());
+    assert_eq!(a.document(), b.document());
+    let doc: serde_json::Value = serde_json::from_str(a.document()).unwrap();
+    // Canonical JSON: sorted keys, sorted/deduplicated blocks, endpoint
+    // records carry only address, ports and protocol — never labels.
+    assert_eq!(a.digest(), manifest::hash(a.document().as_bytes()));
+    assert_eq!(
+        doc["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|entry| entry.as_object().unwrap().keys().cloned())
+            .collect::<std::collections::BTreeSet<_>>(),
+        [
+            "address".to_owned(),
+            "ports".to_owned(),
+            "protocol".to_owned()
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+    );
+    let blocks: Vec<&str> = doc["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b.as_str().unwrap())
+        .collect();
+    assert!(blocks.contains(&"172.20.0.0/16"));
+    assert!(blocks.contains(&"100.64.0.0/10"));
+    let mut sorted_blocks = blocks.clone();
+    sorted_blocks.sort_unstable();
+    assert_eq!(blocks, sorted_blocks);
+    // The argv binds the exact document; the self-check re-verifies it.
+    assert_eq!(a.command().last().unwrap(), a.document());
+    assert_eq!(a.self_check().last().unwrap(), a.document());
+    assert!(a.self_check().contains(&"--self-check".to_owned()));
+    // The compiler refuses unrepresentable entries even from raw callers.
+    let broken = compose::NetworkPolicy {
+        allowed_endpoints: vec![compose::AllowedEndpoint {
+            address: "192.168.1.50/32".into(),
+            protocol: compose::Protocol::Tcp,
+            ports: vec![443, 443],
+            label: None,
+        }],
+        ..compose::NetworkPolicy::default()
+    };
+    assert!(firewall::compile(&broken, 219).is_err());
+    let broken = compose::NetworkPolicy {
+        allowed_endpoints: vec![compose::AllowedEndpoint {
+            address: "not-an-address".into(),
+            protocol: compose::Protocol::Tcp,
+            ports: vec![443],
+            label: None,
+        }],
+        ..compose::NetworkPolicy::default()
+    };
+    assert!(firewall::compile(&broken, 219).is_err());
+}
+
+#[test]
+fn legacy_ip_only_settings_migrate_to_pending_without_activation() {
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join("data");
+    let cache = directory.path().join("cache");
+    std::fs::create_dir_all(&data).unwrap();
+    // A pre-endpoint settings file: IP-only exceptions with no ports.
+    std::fs::write(
+        data.join("settings.json"),
+        r#"{
+  "owner": "test-owner",
+  "active": null,
+  "previous": null,
+  "ready": null,
+  "highest_sequence": 2,
+  "failed_sequence": null,
+  "update_hours": 6,
+  "cache_budget": 12884901888,
+  "background": false,
+  "subnet": null,
+  "network_policy": {
+    "additional_blocks": ["172.20.0.0/16"],
+    "allowed_hosts": [
+      { "address": "8.8.8.8" },
+      { "address": "192.168.1.50", "label": "printer" },
+      { "address": "100.68.97.86/32", "label": "model host" }
+    ],
+    "cgnat_hosts": []
+  }
+}"#,
+    )
+    .unwrap();
+    let store = Store::open(data.clone(), cache.clone()).unwrap();
+    let settings = store.settings().unwrap();
+    // Nothing activates automatically: endpoints stay empty, user blocks stay.
+    assert_eq!(
+        settings.network_policy.additional_blocks,
+        vec!["172.20.0.0/16".to_owned()]
+    );
+    assert!(settings.network_policy.allowed_endpoints.is_empty());
+    assert!(settings.network_policy.cgnat_endpoints.is_empty());
+    // The legacy entries stay listed disabled: public is unnecessary, private
+    // and CGNAT await an explicit protocol/ports decision.
+    assert!(settings.migrated_from_ip_only);
+    assert_eq!(settings.pending_exceptions.len(), 3);
+    assert_eq!(settings.pending_exceptions[0].address, "8.8.8.8");
+    assert!(settings.pending_exceptions[0].unnecessary);
+    assert_eq!(settings.pending_exceptions[1].address, "192.168.1.50");
+    assert!(!settings.pending_exceptions[1].unnecessary);
+    assert_eq!(
+        settings.pending_exceptions[1].label.as_deref(),
+        Some("printer")
+    );
+    assert_eq!(settings.pending_exceptions[2].address, "100.68.97.86/32");
+    assert!(!settings.pending_exceptions[2].unnecessary);
+    // The applied network is never trusted from migration alone.
+    assert_eq!(settings.applied_network, None);
+    // The original file is preserved verbatim for recovery.
+    let backup: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(data.join("settings.pre-migration.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        backup["network_policy"]["allowed_hosts"][1]["address"],
+        serde_json::json!("192.168.1.50")
+    );
+    drop(store);
+    // A subsequent save keeps the pending entries and the endpoint fields.
+    let store = Store::open(data.clone(), cache).unwrap();
+    let settings = store.settings().unwrap();
+    assert!(settings.migrated_from_ip_only);
+    assert_eq!(settings.pending_exceptions.len(), 3);
+    store.save(&settings).unwrap();
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(data.join("settings.json")).unwrap())
+            .expect("settings stay JSON");
+    assert_eq!(
+        raw["pending_exceptions"][2]["address"],
+        serde_json::json!("100.68.97.86/32")
+    );
+    assert_eq!(raw["migrated_from_ip_only"], serde_json::json!(true));
 }

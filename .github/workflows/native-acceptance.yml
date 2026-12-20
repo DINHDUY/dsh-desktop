@@ -30,6 +30,7 @@ jobs:
       DSH_PODMAN_CONNECTION: ${{ vars.DSH_TEST_CONNECTION }}
       CONTAINER_CONNECTION: ${{ vars.DSH_TEST_CONNECTION }}
       DSH_DEVELOPMENT_IMAGE: localhost/dsh-native-ci:${{ github.run_id }}-${{ matrix.runner }}
+      DSH_DEVELOPMENT_GUARD_IMAGE: localhost/dsh-native-ci-guard:${{ github.run_id }}-${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Require an immutable sandbox source revision
@@ -54,6 +55,9 @@ jobs:
       - name: Source image build
         shell: bash
         run: '"${DSH_TEST_PODMAN:-podman}" build --platform "$DSH_IMAGE_PLATFORM" --tag "$DSH_DEVELOPMENT_IMAGE" source-sandbox'
+      - name: Guard image build
+        shell: bash
+        run: '"${DSH_TEST_PODMAN:-podman}" build --platform "$DSH_IMAGE_PLATFORM" --tag "$DSH_DEVELOPMENT_GUARD_IMAGE" -f guard/Containerfile guard'
       - name: Package and exercise the real runtime
         env:
           DSH_COMPOSE_SOURCE: source-sandbox/podman-compose.yml
@@ -61,10 +65,12 @@ jobs:
           pnpm resources:prepare
           pnpm test:podman
           pnpm test:native
-      - name: Remove this run's source-image tag
+      - name: Remove this run's source-image tags
         if: always()
         shell: bash
-        run: '"${DSH_TEST_PODMAN:-podman}" image rm "$DSH_DEVELOPMENT_IMAGE"'
+        run: |
+          "${DSH_TEST_PODMAN:-podman}" image rm "$DSH_DEVELOPMENT_IMAGE"
+          "${DSH_TEST_PODMAN:-podman}" image rm "$DSH_DEVELOPMENT_GUARD_IMAGE"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

@@ -23,9 +23,9 @@ pub struct Settings {
     pub cache_budget: u64,
     pub background: bool,
     pub subnet: Option<u8>,
-    /// Desired egress exceptions. Missing in version 1.0.0 settings, which
-    /// therefore migrate to the secure default: no additional blocks, no
-    /// allowed hosts.
+    /// Desired egress exceptions (endpoint services). Missing in version
+    /// 1.0.0 settings, which therefore migrate to the secure default: no
+    /// additional blocks, no endpoint exceptions.
     #[serde(default)]
     pub network_policy: crate::compose::NetworkPolicy,
     /// The policy last verified as actually applied by isolation checks.
@@ -33,6 +33,23 @@ pub struct Settings {
     /// alone is never evidence of isolation.
     #[serde(default)]
     pub applied_network: Option<crate::compose::NetworkPolicy>,
+    /// Legacy IP-only exceptions preserved as disabled pending entries after
+    /// migration. They are never applied; the interface asks the user to
+    /// choose protocol and ports before any of them can activate.
+    #[serde(default)]
+    pub pending_exceptions: Vec<crate::compose::PendingException>,
+    /// True once legacy IP-only settings have been migrated. The raw pre-
+    /// migration file is preserved alongside for recovery.
+    #[serde(default)]
+    pub migrated_from_ip_only: bool,
+    /// Optional host folder bind-mounted read-write at the container's
+    /// `/data`. Missing means unmapped: the container keeps its persistent
+    /// session volume, which is the default.
+    #[serde(default)]
+    pub data_mount: Option<String>,
+    /// The data mount last verified as actually applied at launch.
+    #[serde(default)]
+    pub applied_data_mount: Option<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -49,6 +66,10 @@ impl Default for Settings {
             subnet: None,
             network_policy: crate::compose::NetworkPolicy::default(),
             applied_network: None,
+            pending_exceptions: Vec::new(),
+            migrated_from_ip_only: false,
+            data_mount: None,
+            applied_data_mount: None,
         }
     }
 }
@@ -88,8 +109,7 @@ impl Store {
             self.save(&settings)?;
             return Ok(settings);
         }
-        let settings: Settings = serde_json::from_slice(&fs::read(file).map_err(Error::io)?)
-            .map_err(|_| Error::new("settings", "Settings are damaged. Preserve application data before repairing the installation."))?;
+        let settings = self.load_settings(&file)?;
         if !crate::manifest::identifier(&settings.owner)
             || settings.update_hours == 0
             || settings.update_hours > 168
@@ -99,6 +119,61 @@ impl Store {
                 "Settings contain invalid ownership or update values. Preserve application data before repair.",
             ));
         }
+        Ok(settings)
+    }
+    fn load_settings(&self, file: &Path) -> Result<Settings> {
+        let raw = fs::read(file).map_err(Error::io)?;
+        let value: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| {
+            Error::new(
+                "settings",
+                "Settings are damaged. Preserve application data before repairing the installation.",
+            )
+        })?;
+        let mut migration = crate::compose::Migration::default();
+        let mut settings_value = value.clone();
+        if let Some(policies) = settings_value
+            .get_mut("network_policy")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            let policy = crate::compose::NetworkPolicy::deserialize_stored(
+                &serde_json::Value::Object(policies.clone()),
+                &mut migration,
+            )?;
+            *policies = serde_json::to_value(&policy)
+                .map_err(|_| Error::io(std::io::Error::other("policy")))?
+                .as_object()
+                .ok_or_else(|| Error::io(std::io::Error::other("policy")))?
+                .clone();
+        }
+        if migration.legacy {
+            // Secure migration: legacy IP-only exceptions cannot be converted
+            // to port-scoped rules without user input. Preserve the original
+            // file verbatim for recovery, withhold all legacy exceptions, and
+            // mark the applied network unknown so the next launch must verify
+            // the new enforcement before anything is trusted.
+            let backup = self.data.join("settings.pre-migration.json");
+            if !backup.exists() {
+                atomic(&backup, &raw)?;
+            }
+            if let Some(object) = settings_value.as_object_mut() {
+                object.insert(
+                    "pending_exceptions".to_owned(),
+                    serde_json::to_value(migration.pending.clone().unwrap_or_default())
+                        .map_err(|_| Error::io(std::io::Error::other("pending")))?,
+                );
+                object.insert(
+                    "migrated_from_ip_only".to_owned(),
+                    serde_json::Value::Bool(true),
+                );
+                object.insert("applied_network".to_owned(), serde_json::Value::Null);
+            }
+        }
+        let settings: Settings = serde_json::from_value(settings_value).map_err(|_| {
+            Error::new(
+                "settings",
+                "Settings are damaged. Preserve application data before repairing the installation.",
+            )
+        })?;
         Ok(settings)
     }
     pub fn save(&self, settings: &Settings) -> Result<()> {

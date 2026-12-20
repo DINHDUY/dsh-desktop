@@ -2,6 +2,7 @@
 pub mod auth;
 pub mod compose;
 pub mod error;
+pub mod firewall;
 pub mod images;
 pub mod lifecycle;
 pub mod manifest;
