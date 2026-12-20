@@ -1,61 +1,44 @@
 name: Deploy the Pages site
+# The single coordinated Pages writer. Only the release workflow may call it,
+# after every candidate and channel has passed verification; an independent
+# push or manual deployment path would allow the committed source channel to
+# replace a newer verified release.
 on:
-  push:
-    branches: [main]
-    paths:
-      - native-channel.json
-      - .github/workflows/pages.yml
-  workflow_dispatch:
-permissions:
-  contents: read
+  workflow_call:
+    inputs:
+      site_artifact:
+        description: Name of the artifact containing the assembled site directory
+        required: true
+        type: string
+        default: dsh-pages-site
 concurrency:
   group: pages
   cancel-in-progress: false
+permissions:
+  contents: read
 jobs:
   deploy:
     runs-on: ubuntu-24.04
+    outputs:
+      page_url: ${{ steps.pages.outputs.page_url }}
     permissions:
       pages: write
       id-token: write
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.pages.outputs.page_url }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          persist-credentials: false
-      - name: Assemble the site
+          name: ${{ inputs.site_artifact }}
+          path: site
+      - name: Verify the assembled site
         run: |
-          mkdir site
-          # The update channel is the payload installed clients consume.
-          cp native-channel.json site/native-channel.json
-          cat > site/index.html <<'HTML'
-          <!doctype html>
-          <html lang="en">
-            <head>
-              <meta charset="utf-8" />
-              <meta name="viewport" content="width=device-width, initial-scale=1" />
-              <meta name="robots" content="noindex" />
-              <title>DSH Desktop</title>
-              <style>
-                body { font-family: system-ui, sans-serif; max-width: 40rem; margin: 4rem auto; padding: 0 1rem; color: #1a1a1a; }
-                a { color: #0b5cad; }
-                code { background: #f2f2f2; padding: 0.1rem 0.3rem; border-radius: 4px; }
-              </style>
-            </head>
-            <body>
-              <h1>DSH Desktop</h1>
-              <p>Desktop application for the isolated DeepSeek Harness Podman sandbox.</p>
-              <ul>
-                <li><a href="https://github.com/DINHDUY/dsh-desktop">Source repository</a></li>
-                <li><a href="https://github.com/DINHDUY/dsh-desktop/releases">Releases</a></li>
-                <li><a href="native-channel.json">Native update channel</a> (<code>native-channel.json</code>)</li>
-              </ul>
-            </body>
-          </html>
-          HTML
+          for file in index.html native-channel.json container-channel.json; do
+            [[ -s "site/$file" ]] || { echo "Missing site file: $file" >&2; exit 1; }
+          done
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: site
-      - id: deployment
+      - id: pages
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

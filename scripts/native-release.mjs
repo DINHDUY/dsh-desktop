@@ -3,8 +3,8 @@ import { createReadStream } from "node:fs";
 import {
   copyFile,
   mkdir,
-  readFile,
   readdir,
+  readFile,
   stat,
   writeFile,
 } from "node:fs/promises";
@@ -76,6 +76,87 @@ export async function verifyArtifact(
       "Native updater signature does not bind the announced version",
     );
 }
+async function checksum(file) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  return hash.digest("hex");
+}
+/** Candidate build record: binds each published artifact to the descriptor, commit and verified bytes. */
+export async function recordIdentity(
+  directory,
+  { descriptorSha256, commit, version },
+  accepted = targets,
+) {
+  if (!Array.isArray(accepted) || accepted.length === 0)
+    throw new Error("Candidate verification requires at least one target");
+  const records = [];
+  for (const target of accepted) {
+    if (!targets.includes(target))
+      throw new Error("Unsupported native release target");
+    const path = join(directory, `${target}.json`);
+    let record;
+    try {
+      record = JSON.parse(await readFile(path, "utf8"));
+    } catch {
+      throw new Error(
+        `Publication gate requires the candidate record for ${target}`,
+      );
+    }
+    if (
+      record.target !== target ||
+      record.version !== version ||
+      record.descriptor_sha256 !== descriptorSha256 ||
+      !/^[0-9a-f]{64}$/u.test(record.descriptor_sha256 || "") ||
+      record.commit !== commit
+    )
+      throw new Error(
+        `Stale or conflicting candidate record: ${target} does not belong to this release identity`,
+      );
+    if (!Array.isArray(record.files) || record.files.length === 0)
+      throw new Error(`Candidate record has no artifact inventory: ${target}`);
+    for (const entry of record.files) {
+      if (
+        basename(entry.file) !== entry.file ||
+        !/^[0-9a-f]{64}$/u.test(entry.sha256 || "") ||
+        !Number.isSafeInteger(entry.bytes) ||
+        entry.bytes < 1
+      )
+        throw new Error(
+          `Invalid candidate artifact entry: ${target}/${entry.file}`,
+        );
+      const bytes = Buffer.from(
+        await readFile(join(directory, entry.file)),
+      ).length;
+      if (bytes !== entry.bytes)
+        throw new Error(
+          `Candidate artifact size changed after recording: ${target}/${entry.file}`,
+        );
+      if ((await checksum(join(directory, entry.file))) !== entry.sha256)
+        throw new Error(
+          `Candidate artifact checksum mismatch: ${target}/${entry.file}`,
+        );
+    }
+    const updater = record.files.find((entry) =>
+      entry.file.endsWith(
+        target.startsWith("darwin")
+          ? ".app.tar.gz"
+          : target.startsWith("windows")
+            ? ".exe"
+            : ".AppImage",
+      ),
+    );
+    if (!updater)
+      throw new Error(`Candidate record has no updater artifact: ${target}`);
+    await verifyArtifact(
+      join(directory, updater.file),
+      record.signature,
+      process.env.DSH_NATIVE_PUBLIC_KEY,
+      version,
+    );
+    records.push(record);
+  }
+  return records;
+}
 async function files(directory) {
   const result = [];
   for (const item of await readdir(directory, { withFileTypes: true })) {
@@ -92,6 +173,7 @@ export async function collect(
   target,
   publicKey,
   version,
+  identity = {},
 ) {
   if (!targets.includes(target))
     throw new Error("Unsupported native release target");
@@ -119,20 +201,43 @@ export async function collect(
   const name = `DSH-Desktop-${version}-${target}${extension}`;
   await copyFile(updater, join(destination, name));
   await copyFile(`${updater}.sig`, join(destination, `${name}.sig`));
+  const distribution = [];
   for (const file of paths.filter((p) => /\.(dmg|deb|rpm|msi)$/u.test(p))) {
-    await copyFile(
-      file,
-      join(destination, `DSH-Desktop-${version}-${target}-${basename(file)}`),
-    );
+    const published = `DSH-Desktop-${version}-${target}-${basename(file)}`;
+    await copyFile(file, join(destination, published));
+    distribution.push({
+      file: published,
+      kind: /\.(dmg|exe|AppImage)$/u.test(published) ? "installer" : "package",
+      bytes: (await stat(join(destination, published))).size,
+      sha256: await checksum(join(destination, published)),
+    });
   }
+  // The record binds every distributed file to this release's descriptor identity.
   await writeFile(
     join(destination, `${target}.json`),
     JSON.stringify({
       target,
       version,
+      commit: identity.commit ?? null,
+      descriptor_sha256: identity.descriptorSha256 ?? null,
       file: name,
       signature,
       bytes: (await stat(updater)).size,
+      files: [
+        {
+          file: name,
+          kind: "updater",
+          bytes: (await stat(updater)).size,
+          sha256: await checksum(updater),
+        },
+        {
+          file: `${name}.sig`,
+          kind: "signature",
+          bytes: (await stat(join(destination, `${name}.sig`))).size,
+          sha256: await checksum(join(destination, `${name}.sig`)),
+        },
+        ...distribution,
+      ],
     }),
   );
 }
@@ -192,7 +297,17 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       process.env.DSH_NATIVE_TARGET,
       publicKey,
       version,
+      {
+        commit: process.env.DSH_DESKTOP_COMMIT || null,
+        descriptorSha256: process.env.DSH_DESCRIPTOR_SHA256 || null,
+      },
     );
+  else if (process.argv[2] === "records")
+    await recordIdentity(resolve(process.argv[3]), {
+      descriptorSha256: process.env.DSH_DESCRIPTOR_SHA256,
+      commit: process.env.DSH_DESKTOP_COMMIT,
+      version,
+    });
   else if (process.argv[2] === "metadata")
     await metadata(
       resolve(process.argv[3]),

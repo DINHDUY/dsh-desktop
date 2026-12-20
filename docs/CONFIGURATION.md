@@ -82,7 +82,7 @@ DSH_IMAGE_REPOSITORY="ghcr.io/example-org/deepseek-sandbox@sha256:<actual-64-hex
 DSH_SANDBOX_REPOSITORY=example-org/deepseek-sandbox
 DSH_SANDBOX_REVISION="<actual-40-character-git-commit>"
 
-DSH_RELEASE_VERSION=release-1
+DSH_CONTAINER_VERSION=release-1
 DSH_RELEASE_SEQUENCE=1
 
 DSH_CONTAINER_UPDATE_URL=https://example-org.github.io/deepseek-sandbox-desktop/container-channel.json
@@ -97,12 +97,12 @@ DSH_NATIVE_UPDATE_URL=https://example-org.github.io/deepseek-sandbox-desktop/nat
 | `DSH_IMAGE_REPOSITORY`     | Full immutable GHCR reference with the actual Linux platform manifest digest. Production rejects mutable tags such as `:latest`.  |
 | `DSH_SANDBOX_REPOSITORY`   | Source repository in `owner/repository` format, containing the sandbox Containerfile and compose. Used by CI.                     |
 | `DSH_SANDBOX_REVISION`     | Exact 40-character source commit used by CI.                                                                                      |
-| `DSH_RELEASE_VERSION`      | Container release identifier, such as `release-1`. Lowercase letters, digits, hyphens and underscores are accepted; dots are not. |
+| `DSH_CONTAINER_VERSION`    | Container release identifier, such as `release-1`. Lowercase letters, digits, hyphens and underscores are accepted; dots are not. |
 | `DSH_RELEASE_SEQUENCE`     | Positive integer that increases with each container release: `1`, `2`, `3` and onward.                                            |
 | `DSH_CONTAINER_UPDATE_URL` | Actual HTTPS location of the signed container update feed.                                                                        |
 | `DSH_NATIVE_UPDATE_URL`    | Actual HTTPS location of the native updater feed.                                                                                 |
 
-Prepare separate `linux/arm64` and `linux/amd64` image archives from the same source revision, with the corresponding actual platform digests. Production containers currently require public GHCR access. The desktop version comes from the package/Cargo/Tauri manifests, currently `0.1.0`; `DSH_RELEASE_VERSION` names the container release and does not change the desktop version.
+Prepare separate `linux/arm64` and `linux/amd64` image archives from the same source revision, with the corresponding actual platform digests. Production containers currently require public GHCR access. The desktop version comes from the package/Cargo/Tauri manifests and is verified coherent by `pnpm version:check`; `DSH_CONTAINER_VERSION` names the filesystem-safe container release identifier and never changes the desktop version. Optionally pin `DSH_SANDBOX_COMPOSE_SHA256` so the release descriptor refuses any sandbox checkout whose compose file differs.
 
 ## Runtime provisioning
 
@@ -172,7 +172,7 @@ APPLE_TEAM_ID=ABCDE12345
 
 `APPLE_SIGNING_IDENTITY` names the installed signing certificate. `APPLE_ID` is the Apple account, `APPLE_PASSWORD` is its app-specific notarization password, and `APPLE_TEAM_ID` is the developer team identifier. The identity text must match your actual certificate.
 
-`DSH_WINDOWS_SIGN_COMMAND` is only needed on Windows. It must invoke the signing tool configured on that runner; leave it blank on macOS/Linux. Reference runner-provided signing credentials rather than placing passwords inside a public command variable.
+`DSH_WINDOWS_SIGN_COMMAND` only affects Windows builds. When set, it must invoke the signing tool configured on that runner; reference runner-provided signing credentials rather than placing passwords inside a public command variable. When it is empty or unset, the Windows installer publishes **unsigned** (SmartScreen warning) so macOS/Linux can release while Windows Authenticode signing is postponed; set the variable once a signing provider is configured.
 
 After exporting your actual local signing/configuration variables, `make build-installer` verifies resources and release prerequisites, then runs Tauri packaging. The publication and metadata scripts live in [scripts/release.mjs](../scripts/release.mjs).
 
@@ -182,14 +182,20 @@ With `DSH_DEVELOPMENT=1` and a locally prepared development image manifest, `mak
 
 ## GitHub variables and secrets
 
-Configure public release metadata as GitHub Variables. The workflow reads the five runtime JSON variables and platform-specific settings from the matching environments: `dsh-macos-arm64`, `dsh-macos-amd64`, `dsh-windows-amd64`, `dsh-linux-arm64` and `dsh-linux-amd64`. Put each runner's executable paths and connection there. Local absolute paths are not portable CI configuration.
+[GitHub Actions setup](GITHUB-ACTIONS-SETUP.md) lists the remaining preparation steps in order (environments, variables, keys, runtime manifests, runner feasibility, acceptance machines, rehearsal, publication).
 
-The current workflow expects these GitHub Secrets:
+The release workflow reads one immutable release descriptor prepared on every dispatch. Public release metadata is repository-level GitHub Variables: `DSH_GITHUB_OWNER`, `DSH_GITHUB_REPOSITORY`, `DSH_IMAGE_NAME`, `DSH_SANDBOX_REPOSITORY`, `DSH_SANDBOX_REVISION`, optionally `DSH_SANDBOX_COMPOSE_SHA256`, the five runtime delivery JSON variables `DSH_RUNTIME_MACOS_ARM64`, `DSH_RUNTIME_MACOS_AMD64`, `DSH_RUNTIME_WINDOWS_AMD64`, `DSH_RUNTIME_LINUX_AMD64` and `DSH_RUNTIME_LINUX_ARM64`, the update URLs, both public verification keys and `DSH_RELEASE_SEQUENCE`. The dispatch inputs `native_version`, `container_version` and `publish` select the release versions and whether anything becomes public.
 
-- `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, if a password is used.
-- `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD` and `APPLE_TEAM_ID` for macOS jobs.
-- `DSH_CONTAINER_SIGNING_KEY`: the PEM private-key contents, rather than a local file path. CI creates a temporary private file for signing and removes it afterward.
+Runner selections are separate variables so hosted-versus-managed routing changes without editing workflows: `DSH_IMAGE_RUNNER_AMD64`, `DSH_IMAGE_RUNNER_ARM64`, `DSH_BUILD_MACOS_ARM64_RUNNER`, `DSH_BUILD_MACOS_AMD64_RUNNER`, `DSH_BUILD_WINDOWS_AMD64_RUNNER`, `DSH_BUILD_LINUX_AMD64_RUNNER`, `DSH_BUILD_LINUX_ARM64_RUNNER`, plus the acceptance machine labels `DSH_ACCEPTANCE_MACOS_ARM64_RUNNER`, `DSH_ACCEPTANCE_MACOS_AMD64_RUNNER`, `DSH_ACCEPTANCE_WINDOWS_AMD64_RUNNER` and `DSH_ACCEPTANCE_ENVIRONMENT`. Record real Podman and headless-Tauri feasibility from the `Linux runner feasibility` workflow before trusting hosted Linux runners; route image and acceptance jobs to managed machines through those variables when it fails. Local absolute paths are not portable CI configuration.
 
-The workflow supplies `GITHUB_TOKEN` for GHCR and GitHub Release publication automatically. `DSH_CONTAINER_SIGNING_KEY_FILE` and `DSH_RUNTIME_MANIFEST_FILE` name local files; their corresponding CI values are supplied through secrets or delivery JSON variables. Native targets and image platforms are selected by the release matrix.
+Two protected GitHub Environments carry credentials. `release-signing` (candidate builds) expects:
+
+- `TAURI_SIGNING_PRIVATE_KEY` and, when used, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+- `APPLE_CERTIFICATE` (Base64 Developer ID `.p12`), `APPLE_CERTIFICATE_PASSWORD` and `KEYCHAIN_PASSWORD` for the temporary hosted build keychain; `APPLE_ID`/`APPLE_PASSWORD` (app-specific) and the non-secret `DSH_APPLE_SIGNING_IDENTITY`/`DSH_APPLE_TEAM_ID` variables for notarization.
+- `DSH_CONTAINER_SIGNING_KEY`: not consumed by builds; it lives on `release-production`.
+
+`release-production` (publication only) expects `DSH_CONTAINER_SIGNING_KEY` (PEM contents; CI creates a temporary private file and removes it afterward) and receives `GITHUB_TOKEN` automatically for GHCR and GitHub Release publication. Windows Authenticode signing uses the `DSH_WINDOWS_SIGN_COMMAND` variable against a configured signing key. Prefer an HSM- or Key Vault-backed certificate with OIDC over committing a PFX.
+
+Rehearsal mode dispatches with `publish: false`: preparation, image builds, signing, acceptance and verification still run end to end, but no GitHub Release is created and Pages is not deployed, so installed clients keep the previous coherent channels. Run a full rehearsal, review the descriptor, candidate records and acceptance evidence, then dispatch again with `publish: true` under the protected environment approval.
 
 Filling these fields supplies configuration; release preparation still requires real verified artifacts and the documented platform checks.
