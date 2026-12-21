@@ -331,11 +331,17 @@ impl Controller {
         // authoritative build input, and an older stored release (for example
         // one saved before a topology change) can no longer be rendered by
         // this build. Pending update transactions keep priority.
-        if consult_packaged(
+        let consult = consult_packaged(
             self.settings.active.as_ref(),
             self.development,
             pending_transaction(&self.settings),
-        ) {
+        ) || (!self.development
+            && !stored_release_is_launchable(
+                self.settings.active.as_ref(),
+                platform()?,
+                env!("CARGO_PKG_VERSION"),
+            ));
+        if consult {
             let bytes = std::fs::read(self.resources.join("manifest.json")).map_err(|_| {
                 Error::new(
                     "bundle_missing",
@@ -1570,6 +1576,13 @@ pub fn pending_transaction(settings: &Settings) -> bool {
 pub fn consult_packaged(active: Option<&Release>, development: bool, pending: bool) -> bool {
     active.is_none() || (development && !pending)
 }
+/// True when a production build can still launch the stored release itself.
+/// A store left by a development build (for example localhost test images)
+/// can never be rendered by an installed release: startup must then fall
+/// back to the packaged bundle instead of failing against the stale one.
+fn stored_release_is_launchable(active: Option<&Release>, platform: &str, version: &str) -> bool {
+    active.is_none_or(|release| release.validate(platform, version, false).is_ok())
+}
 /// True when the packaged release differs from the stored active release.
 /// The comparison uses deterministic JSON serialization; the release stores
 /// its maps in sorted order.
@@ -1581,7 +1594,10 @@ pub fn changed_release(stored: Option<&Release>, packaged: &Release) -> bool {
 }
 #[cfg(test)]
 mod tests {
-    use super::{RecoveryKind, changed_release, consult_packaged, pending_transaction};
+    use super::{
+        RecoveryKind, changed_release, consult_packaged, pending_transaction,
+        stored_release_is_launchable,
+    };
     use crate::{
         manifest::{Image, Release},
         storage::Settings,
@@ -1598,6 +1614,13 @@ mod tests {
             bytes: 1,
             sha256: format!("{digest:02x}"),
         }
+    }
+    /// A release that satisfies every production validation rule.
+    fn launchable_release(version: &str) -> Release {
+        let mut candidate = release(version, 1);
+        let image = candidate.images.get_mut("app").expect("app image");
+        image.sha256 = "0".repeat(64);
+        candidate
     }
     fn release(version: &str, sequence: u64) -> Release {
         Release {
@@ -1640,6 +1663,44 @@ mod tests {
         assert!(changed_release(Some(&stored), &packaged));
         assert!(!changed_release(Some(&stored), &identical));
         assert!(changed_release(None, &packaged));
+    }
+    #[test]
+    fn a_stored_release_this_build_can_always_launch() {
+        // Nothing stored is always relaunchable: the first start adopts.
+        assert!(stored_release_is_launchable(None, "linux/arm64", "1.0.3"));
+        // The packaged production release remains launchable, so production
+        // startup keeps it instead of re-reading the packaged resources.
+        let candidate = launchable_release("release-1");
+        let result = candidate.validate("linux/arm64", "1.0.3", false);
+        assert!(result.is_ok(), "fixture must validate: {:?}", result.err());
+    }
+    #[test]
+    fn a_stored_development_release_is_unlaunchable_for_a_release_build() {
+        // A dev-built store with localhost images can never launch under
+        // release rules; startup must fall back to the packaged bundle.
+        let mut stored = launchable_release("development");
+        let image = stored.images.get_mut("app").expect("app image");
+        image.registry = format!(
+            "localhost/dsh-sandbox@sha256:{}",
+            crate::manifest::hash(b"development")
+        );
+        assert!(!stored_release_is_launchable(
+            Some(&stored),
+            "linux/arm64",
+            "1.0.3"
+        ));
+        // The same stored release stays fine for a development build.
+        assert!(stored.validate("linux/arm64", "1.0.3", true).is_ok());
+    }
+    #[test]
+    fn an_incompatible_stored_release_is_not_kept_by_a_release_build() {
+        let mut stored = launchable_release("release-1");
+        stored.desktop = ">=9.0.0".into();
+        assert!(!stored_release_is_launchable(
+            Some(&stored),
+            "linux/arm64",
+            "1.0.3"
+        ));
     }
     #[test]
     fn update_transactions_take_priority_over_packaging() {
