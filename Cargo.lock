@@ -3039,7 +3039,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-controller"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -3059,7 +3059,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-desktop"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "sandbox-controller",
  "serde",

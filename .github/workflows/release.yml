@@ -7,6 +7,11 @@ on:
         type: boolean
         required: true
         default: false
+      build_only:
+        description: Build unaccepted candidates only (publish must be false)
+        type: boolean
+        required: true
+        default: false
       native_version:
         description: Native SemVer for this release; must match all checked-out manifests
         required: true
@@ -38,8 +43,13 @@ jobs:
       publish: ${{ steps.descriptor.outputs.publish }}
       descriptor_sha256: ${{ steps.descriptor.outputs.descriptor_sha256 }}
     steps:
+      - name: Reject conflicting release options
+        if: ${{ inputs.build_only && inputs.publish }}
+        run: |
+          echo "build_only cannot be combined with publish"
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Require the pinned sandbox source on its remote
+      - name: Validate the pinned sandbox source
         shell: bash
         env:
           DSH_SANDBOX_REPOSITORY: ${{ vars.DSH_SANDBOX_REPOSITORY }}
@@ -47,13 +57,15 @@ jobs:
         run: |
           [[ "$DSH_SANDBOX_REPOSITORY" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]]
           [[ "$DSH_SANDBOX_REVISION" =~ ^[0-9a-f]{40}$ ]]
-          remote=$(git ls-remote "https://github.com/$DSH_SANDBOX_REPOSITORY.git" "$DSH_SANDBOX_REVISION")
-          [[ "$remote" == "$DSH_SANDBOX_REVISION"* ]]
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ vars.DSH_SANDBOX_REPOSITORY }}
           ref: ${{ vars.DSH_SANDBOX_REVISION }}
           path: source-sandbox
+      - name: Verify the checked-out sandbox commit
+        env:
+          DSH_SANDBOX_REVISION: ${{ vars.DSH_SANDBOX_REVISION }}
+        run: test "$(git -C source-sandbox rev-parse HEAD)" = "$DSH_SANDBOX_REVISION"
       - name: One version across every manifest, bound to the release request
         run: node scripts/version-check.mjs "${{ inputs.native_version }}"
       - name: Create the immutable release descriptor
@@ -190,6 +202,9 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version-file: .node-version
+      - name: Linux native build prerequisites
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
       - name: Pinned build tools
         run: |
           rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
@@ -241,28 +256,6 @@ jobs:
           rm -f "$RUNNER_TEMP/certificate.p12"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
           security find-identity -v -p codesigning "$KEYCHAIN"
-      - name: Remove the temporary keychain
-        if: always() && runner.os == 'macOS'
-        env:
-          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
-        run: |
-          [[ -n "$KEYCHAIN_PASSWORD" ]] || exit 0
-          security delete-keychain "$RUNNER_TEMP/dsh-build.keychain" || true
-          rm -f "$RUNNER_TEMP/certificate.p12"
-      - name: Verify platform-local OS signatures before the candidate leaves this machine
-        if: runner.os == 'macOS'
-        # Strict deep codesign verification of the distributed DMG and application;
-        # notarization and staple validation happen inside the Tauri/Apple tooling.
-        run: |
-          app=$(find "target/release/bundle/macos" -maxdepth 1 -name "*.app" -print -quit)
-          [[ -n "$app" ]]
-          codesign --verify --deep --strict --options runtime "$app"
-          spctl --assess --type execute -vv "$app" || true
-          for dmg in target/release/bundle/dmg/*.dmg; do
-            [[ -e "$dmg" ]] || continue
-            codesign --verify "$dmg"
-            xcrun stapler validate "$dmg"
-          done
       - name: Signed installer and updater artifacts
         env:
           APPLE_SIGNING_IDENTITY: ${{ vars.DSH_APPLE_SIGNING_IDENTITY }}
@@ -275,12 +268,33 @@ jobs:
           pnpm release:configure
           node --env-file-if-exists=.env --env-file-if-exists=.credentials node_modules/@tauri-apps/cli/tauri.js build --config src-tauri/tauri.release.conf.json
           pnpm release:native collect
+      - name: Verify platform-local OS signatures before the candidate leaves this machine
+        if: runner.os == 'macOS'
+        run: |
+          app=$(find "target/release/bundle/macos" -maxdepth 1 -name "*.app" -print -quit)
+          [[ -n "$app" ]]
+          codesign --verify --deep --strict --options runtime "$app"
+          spctl --assess --type execute -vv "$app" || true
+          for dmg in target/release/bundle/dmg/*.dmg; do
+            [[ -e "$dmg" ]] || continue
+            codesign --verify "$dmg"
+            xcrun stapler validate "$dmg"
+          done
+      - name: Remove the temporary keychain
+        if: always() && runner.os == 'macOS'
+        env:
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          [[ -n "$KEYCHAIN_PASSWORD" ]] || exit 0
+          security delete-keychain "$RUNNER_TEMP/dsh-build.keychain" || true
+          rm -f "$RUNNER_TEMP/certificate.p12"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: candidates-${{ matrix.target }}
           path: dist/native/
           if-no-files-found: error
   acceptance:
+    if: ${{ !inputs.build_only }}
     needs: [prepare, candidates]
     uses: ./.github/workflows/native-acceptance.yml
     with:
@@ -292,7 +306,7 @@ jobs:
     secrets: inherit
   publish:
     needs: [prepare, images, candidates, acceptance]
-    if: ${{ needs.prepare.outputs.publish == 'true' }}
+    if: ${{ !inputs.build_only && needs.acceptance.result == 'success' && needs.prepare.outputs.publish == 'true' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write

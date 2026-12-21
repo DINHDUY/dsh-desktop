@@ -39,7 +39,7 @@ if (process.argv[2] === "cleanup") {
     await rm(record);
   }
 } else {
-  const owner = process.env.DSH_GITHUB_OWNER;
+  const owner = process.env.DSH_GITHUB_OWNER?.toLowerCase();
   const name = process.env.DSH_IMAGE_NAME;
   const suffix = process.env.DSH_BUILD_SUFFIX;
   if (

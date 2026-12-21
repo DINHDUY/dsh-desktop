@@ -32,11 +32,12 @@ jobs:
       - name: Build, export and import an image without root
         run: |
           mkdir -p "$RUNNER_TEMP/feasibility"
+          printf '#include <stdio.h>\nint main(void) { return puts("feasibility") < 0; }\n' > "$RUNNER_TEMP/feasibility/hello.c"
+          cc -static -o "$RUNNER_TEMP/feasibility/hello" "$RUNNER_TEMP/feasibility/hello.c"
           printf 'FROM scratch\nCOPY hello /hello\n' > "$RUNNER_TEMP/feasibility/Containerfile"
-          echo feasibility > "$RUNNER_TEMP/feasibility/hello"
           podman build --tag localhost/dsh-feasibility "$RUNNER_TEMP/feasibility"
           podman save --format oci-archive --output "$RUNNER_TEMP/feasibility.tar" localhost/dsh-feasibility
           podman rmi localhost/dsh-feasibility
           podman image load --input "$RUNNER_TEMP/feasibility.tar"
-          podman run --rm localhost/dsh-feasibility cat /hello
+          test "$(podman run --rm localhost/dsh-feasibility /hello)" = feasibility
           podman image rm localhost/dsh-feasibility

@@ -84,11 +84,17 @@ gh variable set DSH_CONTAINER_PUBLIC_KEY --body "<printed-base64>"
 gh secret set DSH_CONTAINER_SIGNING_KEY --env release-production < container-key.pem
 ```
 
+The Tauri `.pub` file already contains the encoded public key. Do not base64-encode its contents a second time. If an earlier local setup script did so, replace the variable with the matching `.pub` file contents and verify the corresponding signing key and existing-client key compatibility before releasing.
+
 Delete the local private files after uploading. Rotation must publish the compatible verification key before artifacts signed only by a new key become discoverable.
 
 ## 5. Provide the five runtime delivery manifests
 
 Each `DSH_RUNTIME_*` variable holds the complete validated delivery JSON for one target (`podman` + `tools` + `machine` keys; `machine` is optional on Linux). Build the Linux/Windows/macOS-x64 variants the same way as the existing [runtime-macos-arm64.json](../runtime-macos-arm64.json): trusted HTTPS URLs, real SHA-256 checksums, safe filenames. Validate every variant locally before setting it:
+
+The `Standalone runtime helpers` workflow builds the provider archives on hosted runners, but its Actions artifacts expire and are not stable unauthenticated download URLs for installed applications. Host the verified archives at durable public HTTPS URLs before entering their checksums in the manifests. The existing macOS ARM64 provider URL must also be checked: the historical release asset may no longer exist.
+
+The pinned [Podman 6.1.4 release](https://github.com/containers/podman/releases/tag/v6.1.4) lists an ARM64 macOS installer but no macOS x86_64 installer. A supported Intel Podman distribution must be identified and tested before supplying the macOS x86_64 manifest; do not substitute the ARM64 binary.
 
 ```bash
 DSH_RUNTIME_JSON="$(cat variants/macos-x64.json)" node -e '
@@ -147,7 +153,11 @@ macOS acceptance needs dedicated or managed bare-metal Macs that expose Apple's 
 
 ## 9. Rehearse without publishing
 
-Dispatch `Publish a coherent signed release` with `publish: false`, `native_version` equal to the manifest version (currently `1.0.1`; bump via one coherent operation — `pnpm version:check` enforces it — and `container_version` `release-1`. The rehearsal must produce, without touching the live channels:
+To build candidates before acceptance machines are available, dispatch `Publish a coherent signed release` with `build_only: true`, `publish: false`, the current manifest `native_version`, and a filesystem-safe `container_version` such as `release-1`. Download the `candidates-*` artifacts from that workflow run. They are **unaccepted candidates**, not approved releases. The workflow does not create a GitHub Release or deploy update channels, but its image build does push staged image tags and digests to GHCR. All five runtime manifests and the normal signing credentials are still required.
+
+This mode does not produce acceptance evidence and cannot be combined with `publish: true`. Once acceptance machines are available, run the normal workflow again with `build_only: false`: it rebuilds candidates and tests the candidates from that same run before publication. A manually dispatched acceptance diagnostic does not authorize publication of earlier build-only artifacts.
+
+For a full rehearsal, dispatch `Publish a coherent signed release` with `build_only: false`, `publish: false`, `native_version` equal to the manifest version (currently `1.0.1`; bump via one coherent operation — `pnpm version:check` enforces it), and `container_version` `release-1`. The rehearsal must produce, without touching the live channels:
 
 - the immutable descriptor (review its SHA-256 and contents),
 - immutable GHCR digests for both Linux architectures,
@@ -159,7 +169,7 @@ A failure at any stage must leave the previous channels untouched.
 
 ## 10. Publish
 
-Dispatch again with identical version inputs and `publish: true`. Approve the `release-signing` and `release-production` environment prompts. The workflow then verifies every candidate record, publishes the GitHub Release assets, re-verifies them from their public URLs, deploys the Pages site exactly once, and compares the live site byte-for-byte. Retain the run, descriptor identity and acceptance evidence as the release record.
+Dispatch again with identical version inputs, `build_only: false`, and `publish: true`. Approve the `release-signing` and `release-production` environment prompts. The workflow then verifies every candidate record, publishes the GitHub Release assets, re-verifies them from their public URLs, deploys the Pages site exactly once, and compares the live site byte-for-byte. Retain the run, descriptor identity and acceptance evidence as the release record.
 
 ## 11. Post-publication confirmation
 

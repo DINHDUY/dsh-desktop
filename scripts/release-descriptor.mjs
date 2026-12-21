@@ -78,13 +78,27 @@ export async function prepare(env = process.env, projectRoot = root) {
   if (!/^[a-z0-9][a-z0-9_-]{0,79}$/u.test(imageName))
     throw new Error("DSH_IMAGE_NAME must be a lowercase registry name");
 
-  const verificationKeys = {};
-  for (const key of ["DSH_NATIVE_PUBLIC_KEY", "DSH_CONTAINER_PUBLIC_KEY"]) {
-    const value = required(env, key);
-    if (Buffer.from(value, "base64").length !== 32)
-      throw new Error(`${key} must be a base64 Ed25519 raw public key`);
-    verificationKeys[key] = value;
-  }
+  const nativeKey = required(env, "DSH_NATIVE_PUBLIC_KEY");
+  const nativeKeyLines = Buffer.from(nativeKey, "base64")
+    .toString("utf8")
+    .trim()
+    .split(/\r?\n/u);
+  const nativeKeyBytes = Buffer.from(nativeKeyLines[1] || "", "base64");
+  if (
+    !nativeKeyLines[0]?.startsWith("untrusted comment:") ||
+    nativeKeyBytes.length !== 42 ||
+    nativeKeyBytes.subarray(0, 2).toString() !== "Ed"
+  )
+    throw new Error("DSH_NATIVE_PUBLIC_KEY must be a base64 Tauri public key");
+  const containerKey = required(env, "DSH_CONTAINER_PUBLIC_KEY");
+  if (Buffer.from(containerKey, "base64").length !== 32)
+    throw new Error(
+      "DSH_CONTAINER_PUBLIC_KEY must be a base64 Ed25519 raw public key",
+    );
+  const verificationKeys = {
+    DSH_NATIVE_PUBLIC_KEY: nativeKey,
+    DSH_CONTAINER_PUBLIC_KEY: containerKey,
+  };
 
   // The compose source is only trustworthy when its pin came from the clean
   // checkout in Section 1; a mismatch is refused before any image starts.
@@ -220,6 +234,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (operation === "prepare") {
     const result = await prepare();
     output.push(`descriptor_sha256=${result.identity}`);
+    output.push(`publish=${result.descriptor.publish}`);
     summary = `Release descriptor prepared (${result.identity})`;
   } else if (operation === "verify") {
     const result = await verify();

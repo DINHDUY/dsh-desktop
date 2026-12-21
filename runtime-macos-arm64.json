@@ -5,7 +5,7 @@
     "filename": "podman-installer-macos-arm64.pkg"
   },
   "provider": {
-    "url": "https://github.com/DINHDUY/dsh-desktop/releases/download/v1-0-0/tools-macos-aarch64.tar",
+    "url": "https://github.com/DINHDUY/dsh-desktop/releases/download/runtime-helpers-1/tools-macos-aarch64.tar",
     "sha256": "4b138143da91bb8fbd0fa60cdab4841aa02eef01850d70b5507b812ee7aab8ba",
     "filename": "tools-macos-aarch64.tar"
   },

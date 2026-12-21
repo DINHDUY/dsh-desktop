@@ -1,15 +1,19 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   copyFile,
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import YAML from "yaml";
 import { recordIdentity } from "../scripts/native-release.mjs";
 import { assemble } from "../scripts/pages-site.mjs";
 import {
@@ -46,6 +50,10 @@ beforeAll(async () => {
   await copyFile(join(root, "package.json"), join(fixture, "package.json"));
   const compose = await readFile(join(root, "resources/source-compose.yml"));
   const key = Buffer.alloc(32, 3).toString("base64");
+  const nativeKey = Buffer.concat([
+    Buffer.from("Ed"),
+    Buffer.alloc(40, 3),
+  ]).toString("base64");
   descriptorEnv = {
     DSH_DESKTOP_COMMIT: "c".repeat(40),
     DSH_NATIVE_VERSION: JSON.parse(
@@ -58,7 +66,9 @@ beforeAll(async () => {
     DSH_GITHUB_OWNER: "example",
     DSH_GITHUB_REPOSITORY: "dsh",
     DSH_IMAGE_NAME: "dsh-image",
-    DSH_NATIVE_PUBLIC_KEY: key,
+    DSH_NATIVE_PUBLIC_KEY: Buffer.from(
+      `untrusted comment: test public key\n${nativeKey}\n`,
+    ).toString("base64"),
     DSH_CONTAINER_PUBLIC_KEY: key,
     DSH_SANDBOX_COMPOSE: join(root, "resources/source-compose.yml"),
     DSH_SANDBOX_COMPOSE_SHA256: createHash("sha256")
@@ -125,6 +135,108 @@ describe("release descriptor", () => {
         fixture,
       ),
     ).rejects.toThrow("credential-free HTTPS");
+  });
+
+  it("rejects a raw key where a Tauri public key is required", async () => {
+    await expect(
+      prepareDescriptor(
+        {
+          ...descriptorEnv,
+          DSH_NATIVE_PUBLIC_KEY: Buffer.alloc(32).toString("base64"),
+        },
+        fixture,
+      ),
+    ).rejects.toThrow("DSH_NATIVE_PUBLIC_KEY");
+  });
+
+  it("reports the validated publish flag as a workflow output", async () => {
+    const directory = await realpath(
+      await mkdtemp(join(tmpdir(), "dsh-descriptor-cli-")),
+    );
+    try {
+      await mkdir(join(directory, "scripts"));
+      await copyFile(
+        join(root, "package.json"),
+        join(directory, "package.json"),
+      );
+      for (const file of ["release-descriptor.mjs", "runtime-delivery.mjs"])
+        await copyFile(
+          join(root, "scripts", file),
+          join(directory, "scripts", file),
+        );
+      for (const publish of ["true", "false"]) {
+        const output = join(directory, "github-output");
+        await promisify(execFile)(
+          process.execPath,
+          [join(directory, "scripts/release-descriptor.mjs"), "prepare"],
+          {
+            env: {
+              ...process.env,
+              ...descriptorEnv,
+              DSH_PUBLISH: publish,
+              GITHUB_OUTPUT: output,
+            },
+          },
+        );
+        expect(await readFile(output, "utf8")).toContain(
+          `publish=${publish}\n`,
+        );
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("build-only release workflow", () => {
+  it("runs an executable present in the scratch feasibility image", async () => {
+    const workflow = YAML.parse(
+      await readFile(
+        join(root, ".github/workflows/runner-feasibility.yml"),
+        "utf8",
+      ),
+    );
+    const step = workflow.jobs.feasibility.steps.find(
+      (item) => item.name === "Build, export and import an image without root",
+    );
+    const copied = /COPY hello (\/[^\s\\']+)/u.exec(step.run);
+    const executed = /podman run --rm \S+ (\/[^\s)]+)/u.exec(step.run);
+    expect(copied?.[1]).toBeDefined();
+    expect(executed?.[1]).toBe(copied?.[1]);
+  });
+
+  it("skips acceptance and prevents publication when build-only is selected", async () => {
+    const workflow = YAML.parse(
+      await readFile(join(root, ".github/workflows/release.yml"), "utf8"),
+    );
+    expect(workflow.on.workflow_dispatch.inputs.build_only.default).toBe(false);
+    expect(workflow.jobs.acceptance.if).toContain("!inputs.build_only");
+    expect(workflow.jobs.publish.needs).toContain("acceptance");
+    expect(workflow.jobs.publish.if).toContain("!inputs.build_only");
+    expect(workflow.jobs.publish.if).toContain(
+      "needs.acceptance.result == 'success'",
+    );
+    expect(workflow.jobs.prepare.steps[0].if).toContain(
+      "inputs.build_only && inputs.publish",
+    );
+    const steps = workflow.jobs.candidates.steps;
+    const index = (name) => steps.findIndex((step) => step.name === name);
+    expect(
+      index("Import the Apple certificate into a temporary keychain"),
+    ).toBeLessThan(index("Signed installer and updater artifacts"));
+    expect(index("Signed installer and updater artifacts")).toBeLessThan(
+      index(
+        "Verify platform-local OS signatures before the candidate leaves this machine",
+      ),
+    );
+    expect(
+      index(
+        "Verify platform-local OS signatures before the candidate leaves this machine",
+      ),
+    ).toBeLessThan(index("Remove the temporary keychain"));
+    expect(steps[index("Remove the temporary keychain")].if).toContain(
+      "always()",
+    );
   });
 });
 

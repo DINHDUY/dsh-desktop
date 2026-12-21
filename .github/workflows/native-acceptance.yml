@@ -90,13 +90,14 @@ jobs:
         run: |
           [[ "$DSH_SANDBOX_REPOSITORY" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]]
           [[ "$DSH_SANDBOX_REVISION" =~ ^[0-9a-f]{40}$ ]]
-          remote=$(git ls-remote "https://github.com/$DSH_SANDBOX_REPOSITORY.git" "$DSH_SANDBOX_REVISION")
-          [[ "$remote" == "$DSH_SANDBOX_REVISION"* ]]
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.DSH_SANDBOX_REPOSITORY }}
           ref: ${{ env.DSH_SANDBOX_REVISION }}
           path: source-sandbox
+      - name: Verify the checked-out sandbox commit
+        shell: bash
+        run: test "$(git -C source-sandbox rev-parse HEAD)" = "$DSH_SANDBOX_REVISION"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version-file: .node-version
