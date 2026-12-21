@@ -70,11 +70,14 @@ export function checkVersions(rootDir, expected) {
   const cargoText = readText(rootDir, "Cargo.toml");
   entries.push(["Cargo.toml", workspacePackageVersion(cargoText)]);
   const lockNames = new Set(["sandbox-desktop"]);
-  for (const member of workspaceMembers(cargoText)) {
+  for (const entry of workspaceMembers(cargoText)) {
+    // Cargo workspace members always use forward slashes; normalize backslash
+    // variants so lookups and error messages stay platform-independent.
+    const member = entry.replaceAll("\\", "/");
     const manifest = readText(rootDir, join(member, "Cargo.toml"));
     if (!/^\s*version\.workspace\s*=\s*true$/mu.test(manifest))
       throw new Error(
-        `Version mismatch: ${join(member, "Cargo.toml")} does not declare version.workspace = true`,
+        `Version mismatch: ${member}/Cargo.toml does not declare version.workspace = true`,
       );
     if (member.startsWith("crates/")) {
       const name = /^name\s*=\s*"([^"]+)"/mu.exec(manifest);

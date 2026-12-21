@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { validateDelivery } from "./runtime-delivery.mjs";
 
@@ -89,7 +89,7 @@ export async function prepare(env = process.env, projectRoot = root) {
   // The compose source is only trustworthy when its pin came from the clean
   // checkout in Section 1; a mismatch is refused before any image starts.
   const composeBytes = await readFile(
-    required(env, "DSH_SANDBOX_COMPOSE").startsWith("/")
+    isAbsolute(required(env, "DSH_SANDBOX_COMPOSE"))
       ? required(env, "DSH_SANDBOX_COMPOSE")
       : join(projectRoot, required(env, "DSH_SANDBOX_COMPOSE")),
     "utf8",
@@ -194,7 +194,7 @@ export async function composeCheck(
 ) {
   const { descriptor } = await verify(env, projectRoot);
   const bytes = await readFile(
-    file.startsWith("/") ? file : join(projectRoot, file),
+    isAbsolute(file) ? file : join(projectRoot, file),
   );
   const sha = digest(bytes);
   if (sha !== descriptor.sandbox.compose_sha256)
