@@ -10,7 +10,7 @@ Step-by-step checklist of everything still required before the `Publish a cohere
 > default branch only. Phases `02`–`06` are unaffected.
 
 The setup itself is scripted: `.release/` contains a phase-per-step CLI
-(see [.release/README.md](../.release/README.md) — local and git-ignored).
+(see `.release/README.md` — local and git-ignored, so it is not checked out in CI).
 Run `node .release/setup.mjs <phase>` for a dry-run and add `--apply --yes`
 to execute. The manual sections below remain manual (protection reviewers,
 runner registration).
