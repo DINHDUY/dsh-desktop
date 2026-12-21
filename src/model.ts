@@ -122,6 +122,33 @@ export function validEndpoint(
   return cgnat ? isCgnat(raw ?? "") : isPrivate(raw ?? "");
 }
 /** Derive enabled actions from observable lifecycle state. */
+/** One-click first-run remediation offered next to a failure alert.
+ * The label is display-only; the native controller validates and executes. */
+export interface RecoveryAction {
+  kind: "podmanInstall" | "helperInstall" | "stopMachine";
+  label: string;
+}
+/** Maps a failure code to its single recovery action; unrelated codes
+ * (download cancellation, ownership, policy, updates) never offer one. */
+export function recoveryAction(failure: {
+  code: string;
+  message: string;
+}): RecoveryAction | null {
+  switch (failure.code) {
+    // Podman is absent and the verified installer was handed to the OS.
+    case "authorization_required":
+      return { kind: "podmanInstall", label: "Install Podman" };
+    // The pinned compose helper could not be resolved at all.
+    case "provider_missing":
+      return { kind: "helperInstall", label: "Install compose helper" };
+    // Only one Podman VM can run at a time on this platform; stopping the
+    // foreign machine frees the slot for the app machine.
+    case "connection_busy":
+      return { kind: "stopMachine", label: "Stop the other Podman machine" };
+    default:
+      return null;
+  }
+}
 export function actions(status: Status) {
   const busy = !["idle", "ready", "failed"].includes(status.phase);
   return {

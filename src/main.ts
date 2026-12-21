@@ -5,6 +5,7 @@ import {
   defaultPolicy,
   type EndpointProtocol,
   isCgnat,
+  recoveryAction,
   type LogEntry,
   type PolicyDraft,
   parsePorts,
@@ -25,7 +26,7 @@ root.innerHTML = `<section class="setup">
 </nav>
 <div id="panel-sandbox" role="tabpanel">
 <div class="notice"><span class="indicator" aria-hidden="true"></span><div><h2 id="phase" aria-live="polite"></h2><p id="release"></p></div></div>
-<p id="error" role="alert" hidden></p>
+<p id="error" role="alert" hidden></p><button id="recover" type="button" hidden></button>
 <ol class="steps" id="steps"></ol>
 <div class="actions"><button id="start" type="button"></button><button id="restart" type="button"></button><button id="stop" type="button"></button><button id="cancel" type="button"></button></div>
 <hr>
@@ -374,6 +375,11 @@ function render() {
   const failure = status.failure ?? operationFailure;
   element("error").hidden = failure === null;
   element("error").textContent = failure?.message ?? "";
+  const recovery = failure === null ? null : recoveryAction(failure);
+  const recover = element<HTMLButtonElement>("recover");
+  recover.hidden = recovery === null;
+  recover.textContent = recovery?.label ?? "";
+  recover.disabled = pending;
   element("updates").textContent = updateText(status.update);
   for (const key of ["start", "restart", "stop", "cancel"] as const) {
     element<HTMLButtonElement>(key).hidden = !enabled[key];
@@ -429,6 +435,13 @@ for (const [id, name] of [
   ["native-update", "native_update"],
 ])
   element(id).addEventListener("click", () => void command(name));
+// The one-click remediation button is derived from the current failure;
+// only the three first-run runtime conditions map to a recovery action.
+element("recover").addEventListener("click", () => {
+  const failure = status.failure ?? operationFailure;
+  const action = failure === null ? null : recoveryAction(failure);
+  if (action) void command("recover_runtime", { kind: action.kind });
+});
 element<HTMLInputElement>("background").addEventListener(
   "change",
   () =>

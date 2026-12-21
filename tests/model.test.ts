@@ -4,6 +4,7 @@ import {
   isCgnat,
   isPrivate,
   parsePorts,
+  recoveryAction,
   type Status,
   updateText,
   validBlock,
@@ -114,5 +115,26 @@ describe("setup actions", () => {
     );
     expect(updateText("rolled_back")).toContain("sessions were restored");
     expect(updateText("<script>")).not.toContain("<script>");
+  });
+});
+
+describe("recovery actions", () => {
+  const f = (code: string) => ({ code, message: "" });
+  it("maps each recoverable failure code to exactly one action", () => {
+    expect(recoveryAction(f("authorization_required"))).toMatchObject({
+      kind: "podmanInstall",
+    });
+    expect(recoveryAction(f("provider_missing"))).toMatchObject({
+      kind: "helperInstall",
+    });
+    expect(recoveryAction(f("connection_busy"))).toMatchObject({
+      kind: "stopMachine",
+    });
+  });
+  it("offers no recovery for unrelated or absent failures", () => {
+    expect(recoveryAction(f("operation"))).toBeNull();
+    expect(recoveryAction(f("cancelled"))).toBeNull();
+    expect(recoveryAction(f("ownership_conflict"))).toBeNull();
+    expect(recoveryAction(f(""))).toBeNull();
   });
 });

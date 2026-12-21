@@ -383,7 +383,9 @@ pub async fn discover(
     if existing.is_none_or(|m| m["Running"] != true) {
         let mut start = runner.command();
         start.args(["machine", "start", "--update-connection=false", &machine]);
-        execute(start, 180, &cancel).await?;
+        execute(start, 180, &cancel)
+            .await
+            .map_err(connection_blocked)?;
     }
     store.json(
         "machine.json",
@@ -393,7 +395,10 @@ pub async fn discover(
         connection: Some(machine),
         ..runner
     };
-    let info = runner.json(&["info", "--format", "json"]).await?;
+    let info = runner
+        .json(&["info", "--format", "json"])
+        .await
+        .map_err(connection_blocked)?;
     validate_version(info["version"]["Version"].as_str().unwrap_or_default())?;
     if info["host"]["security"]["rootless"] != true {
         return Err(Error::new(
@@ -402,6 +407,72 @@ pub async fn discover(
         ));
     }
     Ok(runner)
+}
+/// On Apple Virtualization only one Podman VM can run at a time, so starting
+/// or contacting the app machine while another occupies the slot is the
+/// actionable connection failure; every other failure keeps its own code.
+fn connection_blocked(error: Error) -> Error {
+    if error.code == "runtime_command" || error.code == "timeout" {
+        return Error::new(
+            "connection_busy",
+            "Another Podman machine is holding the only available virtual machine slot. Stop it from the setup window, or close it in Podman Desktop, then retry.",
+        );
+    }
+    error
+}
+/// Names of machines a recovery stop may target: every *running* machine
+/// except the app-owned one. Stopped machines are authorized solely by the
+/// user's explicit recovery action, so the filter must be exact.
+fn stop_targets<'a>(machines: &'a [serde_json::Value], owned: &'a str) -> Vec<&'a str> {
+    machines
+        .iter()
+        .filter(|machine| machine["Name"].as_str().is_some_and(|n| n != owned))
+        .filter(|machine| machine["Running"] == true)
+        .filter_map(|machine| machine["Name"].as_str())
+        .collect()
+}
+/// Stops every running Podman machine except the app-owned one. The app owns
+/// only its own machine (`machine_name(owner)`, recorded with an ownership
+/// entry). Each stop is bounded and independent: one stuck machine cannot
+/// block the others, and the caller re-runs discovery.
+pub async fn recover_connection(
+    store: &Store,
+    resources: &Path,
+    owner: &str,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let private = store.data.join("tools");
+    let bundled = crate::tools::bundled(resources, &private)?;
+    let podman = match find("podman", &private) {
+        Some(path) if compatible(&path, &cancel).await.unwrap_or(false) => Some(path),
+        _ => bundled.and_then(|b| b.0),
+    };
+    let Some(podman) = podman.filter(|path| path.is_file()) else {
+        return Err(Error::new(
+            "setup_required",
+            "Podman is missing. Install the supported Podman distribution, then retry setup.",
+        ));
+    };
+    let mut list = Command::new(&podman);
+    list.args(["machine", "list", "--format", "json"]);
+    let machines: Vec<serde_json::Value> =
+        serde_json::from_slice(&execute(list, 30, &cancel).await?)
+            .map_err(|_| Error::new("machine", "Cannot inspect Podman machines."))?;
+    let owned = machine_name(owner);
+    for machine in machines {
+        if cancel.is_cancelled() {
+            return Err(Error::new(
+                "cancelled",
+                "Recovery cancelled before the machine stop completed.",
+            ));
+        }
+        if let Some(name) = stop_targets(&[machine], &owned).first().copied() {
+            let mut stop = Command::new(&podman);
+            stop.args(["machine", "stop", name]);
+            let _ = execute(stop, 120, &cancel).await;
+        }
+    }
+    Ok(())
 }
 async fn compatible(path: &Path, cancel: &CancellationToken) -> Result<bool> {
     let mut command = Command::new(path);
@@ -446,17 +517,25 @@ async fn resolve_provider(
     {
         return Ok(path);
     }
-    download(
-        delivery.provider.as_ref().ok_or_else(|| {
-            Error::new(
-                "provider_required",
-                "The pinned compose helper is missing. Repair runtime tools, then retry.",
-            )
-        })?,
-        private,
-        cancel,
-    )
-    .await
+    // A helper the delivery cannot provide is unrecoverable from the setup
+    // window; a helper that could be supplied but was not found is the
+    // actionable one-click helper-install condition.
+    let Some(artifact) = delivery.provider.as_ref() else {
+        return Err(Error::new(
+            "provider_missing",
+            "The pinned compose helper is missing from the verified tools. Repair runtime tools, then retry.",
+        ));
+    };
+    download(artifact, private, cancel).await?;
+    if let Some(path) = find("podman-compose", private)
+        && compatible_provider(&path, cancel).await.unwrap_or(false)
+    {
+        return Ok(path);
+    }
+    Err(Error::new(
+        "provider_missing",
+        "The pinned compose helper is missing from the verified tools. Repair runtime tools, then retry.",
+    ))
 }
 #[cfg(windows)]
 async fn windows_prerequisites(cancel: &CancellationToken) -> Result<()> {
@@ -493,4 +572,43 @@ pub fn validate_version(version: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod recovery {
+    use super::*;
+    fn machine(name: &str, running: bool) -> serde_json::Value {
+        serde_json::json!({"Name": name, "Running": running})
+    }
+    fn blocked(code: &'static str) -> bool {
+        connection_blocked(Error::new(code, "original")).code == "connection_busy"
+    }
+    #[test]
+    fn recovery_stops_only_running_foreign_machines() {
+        let owned = machine_name("e631fe6740eb4a1abb4e9faf78c1c51c");
+        let machines = vec![
+            machine(owned.as_str(), true),           // the app's own machine
+            machine("podman-machine-default", true), // a foreign running one
+            machine("podman-machine-stopped", false),
+            machine("other-busy", true),
+        ];
+        assert_eq!(
+            stop_targets(&machines, &owned),
+            vec!["podman-machine-default", "other-busy"]
+        );
+    }
+    #[test]
+    fn recovery_keeps_everything_when_no_foreign_machine_runs() {
+        let owned = machine_name("e631fe6740eb4a1abb4e9faf78c1c51c");
+        let machines = vec![machine(owned.as_str(), true), machine("idle-vm", false)];
+        assert!(stop_targets(&machines, &owned).is_empty());
+    }
+    #[test]
+    fn only_actionable_connection_failures_map_to_busy() {
+        assert!(blocked("runtime_command"));
+        assert!(blocked("timeout"));
+        assert!(!blocked("cancelled"));
+        assert!(!blocked("machine_resources"));
+        assert!(!blocked("storage"));
+    }
 }

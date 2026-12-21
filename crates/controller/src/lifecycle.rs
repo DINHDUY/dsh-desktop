@@ -15,6 +15,17 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
+/// Which first-run runtime condition the setup window asked to recover.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RecoveryKind {
+    /// The verified Podman package was downloaded and handed to the OS installer.
+    PodmanInstall,
+    /// The pinned podman-compose helper is missing from the tools.
+    HelperInstall,
+    /// A foreign Podman machine blocks the app's connection.
+    StopMachine,
+}
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -621,6 +632,57 @@ impl Controller {
                 .podman(&["stop", "--time", "15", &id], 45)
                 .await?;
             self.runner()?.podman(&["rm", &id], 30).await?;
+        }
+        Ok(())
+    }
+    /// One-click first-run remediation for the setup window: each kind
+    /// re-enters an existing setup path, never a new setup pipeline.
+    /// - PodmanInstall: the verified package was already handed to the OS
+    ///   installer, so re-running discovery finds the installed Podman.
+    /// - HelperInstall: clears any cached runner so discovery re-resolves
+    ///   the compose helper from the verified delivery.
+    /// - StopMachine: stops every running Podman machine except the
+    ///   app-owned one (foreign stops are authorized only by this explicit
+    ///   user action), then re-runs discovery.
+    pub async fn recover(&mut self, kind: RecoveryKind) -> Result<()> {
+        self.transition(Phase::Provisioning);
+        self.status.failure = None;
+        let resources = self
+            .resources
+            .parent()
+            .ok_or_else(|| Error::invalid("Missing runtime resource directory."))?
+            .to_path_buf();
+        let owner = self.settings.owner.clone();
+        let cancel = self.cancel.clone();
+        let result = match kind {
+            RecoveryKind::PodmanInstall | RecoveryKind::HelperInstall => {
+                self.runner = None;
+                runtime::discover(&self.store, &resources, &owner, &self.delivery, cancel)
+                    .await
+                    .map(|runner| {
+                        self.runner = Some(runner);
+                    })
+            }
+            RecoveryKind::StopMachine => {
+                runtime::recover_connection(&self.store, &resources, &owner, cancel.clone())
+                    .await?;
+                self.runner = None;
+                runtime::discover(&self.store, &resources, &owner, &self.delivery, cancel)
+                    .await
+                    .map(|runner| {
+                        self.runner = Some(runner);
+                    })
+            }
+        };
+        if let Err(error) = result {
+            self.transition(Phase::Failed);
+            self.status.failure = Some(error.clone());
+            return Err(error);
+        }
+        self.step(Step::Podman, StepState::Done);
+        self.transition(Phase::Idle);
+        if let Some(runner) = &mut self.runner {
+            runner.cancel = CancellationToken::new();
         }
         Ok(())
     }
@@ -1519,7 +1581,7 @@ pub fn changed_release(stored: Option<&Release>, packaged: &Release) -> bool {
 }
 #[cfg(test)]
 mod tests {
-    use super::{changed_release, consult_packaged, pending_transaction};
+    use super::{RecoveryKind, changed_release, consult_packaged, pending_transaction};
     use crate::{
         manifest::{Image, Release},
         storage::Settings,
@@ -1592,5 +1654,20 @@ mod tests {
             ..Settings::default()
         };
         assert!(pending_transaction(&rolled_back));
+    }
+    #[test]
+    fn recovery_kinds_use_the_ui_camel_case_vocabulary() {
+        // The setup window sends exactly these kind strings verbatim.
+        for (kind, name) in [
+            (RecoveryKind::PodmanInstall, "podmanInstall"),
+            (RecoveryKind::HelperInstall, "helperInstall"),
+            (RecoveryKind::StopMachine, "stopMachine"),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), format!("\"{name}\""));
+            assert_eq!(
+                serde_json::from_str::<RecoveryKind>(&format!("\"{name}\"")).unwrap(),
+                kind
+            );
+        }
     }
 }

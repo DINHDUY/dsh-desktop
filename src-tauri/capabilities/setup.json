@@ -11,6 +11,7 @@
     "allow-restart",
     "allow-cancel",
     "allow-check-updates",
+    "allow-recover-runtime",
     "allow-set-background",
     "allow-get-network-policy",
     "allow-set-network-policy",

@@ -12,6 +12,7 @@ fn main() {
             "restart",
             "cancel",
             "check_updates",
+            "recover_runtime",
             "set_background",
             "get_network_policy",
             "set_network_policy",

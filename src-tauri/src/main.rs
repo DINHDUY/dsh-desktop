@@ -7,7 +7,7 @@ use sandbox_controller::{
     auth,
     compose::{AllowedEndpoint, NetworkPolicy},
     error::{Error, Result},
-    lifecycle::{self, Controller, Phase, Status},
+    lifecycle::{self, Controller, Phase, RecoveryKind, Status},
     runtime::Delivery,
     storage::Store,
     updates::UpdateConfig,
@@ -155,6 +155,20 @@ async fn start(window: WebviewWindow, state: State<'_, Arc<AppState>>) -> Result
 #[tauri::command]
 async fn restart(window: WebviewWindow, state: State<'_, Arc<AppState>>) -> Result<()> {
     run_start(window, state, true).await
+}
+/// One-click first-run remediation for the setup window. The kind is a
+/// validated enum; every branch re-enters an existing setup path.
+#[tauri::command]
+async fn recover_runtime(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    kind: RecoveryKind,
+) -> Result<()> {
+    local(&window)?;
+    let mut controller = state.controller.lock().await;
+    let result = controller.recover(kind).await;
+    snapshot(&state, &controller.status);
+    result
 }
 #[tauri::command]
 async fn stop(window: WebviewWindow, state: State<'_, Arc<AppState>>) -> Result<()> {
@@ -480,6 +494,7 @@ fn main() {
             restart,
             cancel,
             check_updates,
+            recover_runtime,
             set_background,
             native_update,
             get_network_policy,
