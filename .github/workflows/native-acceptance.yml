@@ -57,7 +57,7 @@ jobs:
       - id: select
         shell: bash
         env:
-          TARGETS: ${{ inputs.targets || github.event.inputs.targets }}
+          TARGETS: ${{ inputs.targets }}
           RUNNER_MACOS_ARM64: ${{ vars.DSH_ACCEPTANCE_MACOS_ARM64_RUNNER }}
           RUNNER_MACOS_AMD64: ${{ vars.DSH_ACCEPTANCE_MACOS_AMD64_RUNNER }}
           RUNNER_WINDOWS_AMD64: ${{ vars.DSH_ACCEPTANCE_WINDOWS_AMD64_RUNNER }}

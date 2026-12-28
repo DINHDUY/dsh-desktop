@@ -418,6 +418,9 @@ jobs:
     needs: [prepare, publish]
     if: ${{ needs.publish.result == 'success' && needs.prepare.outputs.update_channels == 'true' }}
     permissions:
+      # The called workflow requests contents: read; job-level permissions
+      # replace the workflow-level grant, so it must be repeated here.
+      contents: read
       pages: write
       id-token: write
     # One deployment call across all workflows; a failed asset publication or
