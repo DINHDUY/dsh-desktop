@@ -202,7 +202,10 @@ jobs:
           # The `runner` context is unavailable in job-level env, so the
           # registry auth path is set on the steps that use it.
           REGISTRY_AUTH_FILE: ${{ runner.temp }}/dsh-release-auth-${{ github.run_id }}-${{ matrix.architecture }}.json
-          DSH_REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The user-namespace GHCR packages are not linked to this
+          # repository, so GITHUB_TOKEN cannot write them; a PAT secret with
+          # write:packages takes over when present.
+          DSH_REGISTRY_TOKEN: ${{ secrets.DSH_GHCR_TOKEN || secrets.GITHUB_TOKEN }}
           DSH_REGISTRY_USER: ${{ github.actor }}
           DSH_IMAGE_NAME: ${{ vars.DSH_IMAGE_NAME }}
           DSH_BUILD_SUFFIX: ${{ github.run_id }}
