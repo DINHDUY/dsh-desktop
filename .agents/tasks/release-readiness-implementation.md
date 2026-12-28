@@ -2,7 +2,7 @@
 
 ## Objective
 
-Implement the repo-side items of docs/RELEASE-READINESS-PLAN.md: immutable release descriptor, version coherence, staged release workflow, reusable acceptance, single Pages writer, candidate records, publication verification, and rehearsal mode.
+Implement the repo-side release-readiness items now summarized in docs/PLAN.md: immutable release descriptor, version coherence, staged release workflow, reusable acceptance, single Pages writer, candidate records, publication verification, and rehearsal mode.
 
 ## Status
 
@@ -31,4 +31,4 @@ Sibling repo fast-forwarded to `84ff5e8` (no overlap with local edits); the guar
 
 ## Next
 
-Remaining GitHub Actions preparation is documented step by step (environments, variables, keys, runtime manifests, Apple/Windows signing, runner feasibility, acceptance machines, rehearsal, publication) in [docs/GITHUB-ACTIONS-SETUP.md](../../docs/GITHUB-ACTIONS-SETUP.md); run those phases, then dispatch a non-publishing rehearsal before any `publish: true` (requires user authorization). Desktop-repo changes from this task are still uncommitted on `master` (base `2623815`).
+Complete the remaining GitHub Actions preparation (environments, variables, keys, runtime manifests, Apple/Windows signing, runner feasibility and acceptance machines), then dispatch a non-publishing rehearsal before any `publish: true` (requires user authorization). Desktop-repo changes from this task are still uncommitted on `master` (base `2623815`).

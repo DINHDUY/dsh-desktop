@@ -1,6 +1,6 @@
 {
   "name": "deepseek-sandbox-desktop",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@12.18.0",
@@ -35,7 +35,8 @@
     "runtime:configure": "node --env-file-if-exists=.env --env-file-if-exists=.credentials scripts/runtime-config.mjs"
   },
   "dependencies": {
-    "@tauri-apps/api": "2.13.0"
+    "@tauri-apps/api": "2.13.0",
+    "@tauri-apps/plugin-dialog": "2.9.0"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.6",

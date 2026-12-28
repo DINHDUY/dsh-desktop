@@ -8,7 +8,7 @@ use sandbox_controller::{
     compose::{AllowedEndpoint, NetworkPolicy},
     error::{Error, Result},
     lifecycle::{self, Controller, Phase, RecoveryKind, Status},
-    runtime::Delivery,
+    runtime::{self, Delivery},
     storage::Store,
     updates::UpdateConfig,
 };
@@ -359,6 +359,16 @@ fn take_logs(
 struct DataMountInput {
     /// `null` or empty removes the mapping and restores the session volume.
     path: Option<String>,
+    /// A named mapping under /mnt; absent means the existing /data mapping.
+    name: Option<String>,
+}
+#[derive(serde::Serialize)]
+struct DataMountState {
+    path: Option<String>,
+    applied_path: Option<String>,
+    supported: bool,
+    named_mounts: Vec<sandbox_controller::compose::NamedMount>,
+    applied_named_mounts: Vec<sandbox_controller::compose::NamedMount>,
 }
 #[tauri::command]
 async fn set_data_mount(
@@ -368,19 +378,29 @@ async fn set_data_mount(
 ) -> Result<()> {
     local(&window)?;
     let mut controller = state.controller.lock().await;
-    controller.set_data_mount(input.path.as_deref())?;
+    if let Some(name) = input.name.as_deref() {
+        controller.set_named_mount(name, input.path.as_deref())?;
+    } else {
+        controller.set_data_mount(input.path.as_deref())?;
+    }
     snapshot(&state, &controller.status);
     Ok(())
 }
-/// Removes any pending host-folder mapping and reports the empty draft.
+/// Reports the configured host folder and whether this runtime can share it.
 #[tauri::command]
 async fn get_data_mount(
     window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
-) -> Result<Option<String>> {
+) -> Result<DataMountState> {
     local(&window)?;
     let controller = state.controller.lock().await;
-    Ok(controller.settings.data_mount.clone())
+    Ok(DataMountState {
+        path: controller.settings.data_mount.clone(),
+        applied_path: controller.settings.applied_data_mount.clone(),
+        supported: runtime::host_folder_sharing_supported(),
+        named_mounts: controller.settings.named_mounts.clone(),
+        applied_named_mounts: controller.settings.applied_named_mounts.clone(),
+    })
 }
 #[tauri::command]
 async fn native_update(window: WebviewWindow, state: State<'_, Arc<AppState>>) -> Result<()> {
@@ -486,6 +506,7 @@ fn main() {
                 }
             }
         })
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             status,

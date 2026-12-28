@@ -34,6 +34,286 @@ pub fn machine_name(owner: &str) -> String {
     let digest = crate::manifest::hash(owner.as_bytes());
     format!("dsh-desktop-{}", &digest[..18])
 }
+fn shared_machine_name(owner: &str) -> String {
+    machine_name(&format!("{owner}:host-home"))
+}
+pub const fn host_folder_sharing_supported() -> bool {
+    cfg!(any(target_os = "linux", target_os = "macos", windows))
+}
+#[cfg(target_os = "macos")]
+fn host_home() -> Result<PathBuf> {
+    let path = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
+        Error::new(
+            "data_mount_path",
+            "The current user's home directory could not be determined.",
+        )
+    })?;
+    let path = std::fs::canonicalize(path).map_err(|_| {
+        Error::new(
+            "data_mount_path",
+            "The current user's home directory could not be accessed.",
+        )
+    })?;
+    if path.to_string_lossy().contains(':') {
+        return Err(Error::new(
+            "data_mount_path",
+            "The current user's home directory cannot be represented safely in a Podman mount.",
+        ));
+    }
+    Ok(path)
+}
+pub fn windows_guest_path(path: &str) -> Result<String> {
+    let normalized = path.replace('\\', "/");
+    let normalized = normalized.strip_prefix("//?/").unwrap_or(&normalized);
+    let bytes = normalized.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'/' {
+        return Err(Error::new(
+            "data_mount_path",
+            "Choose a local Windows drive folder; network paths are not supported.",
+        ));
+    }
+    let drive = (bytes[0] as char).to_ascii_lowercase();
+    let mut components = Vec::new();
+    for component in normalized[3..].split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            return Err(Error::new(
+                "data_mount_path",
+                "The Windows folder path is not in a supported canonical form.",
+            ));
+        }
+        components.push(component);
+    }
+    if components.is_empty() {
+        return Err(Error::new(
+            "data_mount_path",
+            "A drive root cannot be mapped into the sandbox.",
+        ));
+    }
+    Ok(format!("/mnt/{drive}/{}", components.join("/")))
+}
+/// Resolve the host path to the corresponding path visible to Podman in its VM.
+pub fn container_data_mount_path(path: &Path) -> Result<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = host_home()?;
+        if !path.starts_with(&home) || path == home {
+            return Err(Error::new(
+                "data_mount_path",
+                "On macOS, choose a folder inside your home directory. The home directory itself cannot be mapped.",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        return windows_guest_path(path.to_str().ok_or_else(|| {
+            Error::new(
+                "data_mount_path",
+                "The Windows folder path cannot be represented safely.",
+            )
+        })?);
+    }
+    #[cfg(not(windows))]
+    {
+        let path = path
+            .to_str()
+            .ok_or_else(|| Error::new("data_mount_path", "The folder path is not valid UTF-8."))?;
+        Ok(path.to_owned())
+    }
+}
+fn desired_shared_home(owner: &str, requested: bool) -> bool {
+    cfg!(target_os = "macos") && requested && shared_machine_name(owner) != machine_name(owner)
+}
+fn machine_name_for_sharing(owner: &str, shared_home: bool) -> String {
+    if shared_home {
+        shared_machine_name(owner)
+    } else {
+        machine_name(owner)
+    }
+}
+fn read_machine_record(store: &Store) -> Result<Option<serde_json::Value>> {
+    let path = store.data.join("machine.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(path).map_err(Error::io)?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| Error::new("ownership", "The app machine ownership record is invalid."))
+}
+fn managed_machine_names(record: &serde_json::Value, owner: &str) -> Result<Vec<String>> {
+    let mut names = record["machines"]
+        .as_array()
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if let Some(active) = record["name"].as_str()
+        && !names.iter().any(|name| name == active)
+    {
+        names.push(active.to_owned());
+    }
+    let valid = [machine_name(owner), shared_machine_name(owner)];
+    if names
+        .iter()
+        .any(|name| !valid.iter().any(|expected| expected == name))
+    {
+        return Err(Error::new(
+            "ownership",
+            "The app machine ownership record contains an unknown machine. Preserve it and repair setup.",
+        ));
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+pub fn machine_shares_home(store: &Store) -> Result<bool> {
+    Ok(read_machine_record(store)?
+        .is_some_and(|record| record["shared_home"].as_bool() == Some(true)))
+}
+#[derive(Clone)]
+pub struct MachineMigration {
+    pub from: String,
+    pub from_shared_home: bool,
+    pub backup: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+pub fn pending_machine_migration(store: &Store) -> Result<Option<MachineMigration>> {
+    let Some(record) = read_machine_record(store)? else {
+        return Ok(None);
+    };
+    let Some(migration) = record.get("migration") else {
+        return Ok(None);
+    };
+    let from = migration["from"].as_str().unwrap_or_default();
+    let from_shared_home = migration["from_shared_home"].as_bool().unwrap_or(false);
+    let backup = migration["backup"].as_str().unwrap_or_default();
+    let bytes = migration["bytes"].as_u64().unwrap_or_default();
+    let sha256 = migration["sha256"].as_str().unwrap_or_default();
+    if backup != "machine-data-migration.tar"
+        || from
+            != machine_name_for_sharing(
+                record["owner"].as_str().unwrap_or_default(),
+                from_shared_home,
+            )
+        || from == record["name"].as_str().unwrap_or_default()
+        || bytes == 0
+        || !crate::manifest::digest(&format!("sha256:{sha256}"))
+        || migration["to"].as_str() != record["name"].as_str()
+    {
+        return Err(Error::new(
+            "machine_migration",
+            "The machine migration record is invalid. Preserve the session backup before retrying.",
+        ));
+    }
+    Ok(Some(MachineMigration {
+        from: from.to_owned(),
+        from_shared_home,
+        backup: backup.to_owned(),
+        bytes,
+        sha256: sha256.to_owned(),
+    }))
+}
+pub fn begin_machine_migration(
+    store: &Store,
+    owner: &str,
+    shared_home: bool,
+    backup: &str,
+    bytes: u64,
+    sha256: &str,
+) -> Result<String> {
+    let mut record = read_machine_record(store)?
+        .ok_or_else(|| Error::new("ownership", "The app machine ownership record is missing."))?;
+    if record["owner"] != owner
+        || backup != "machine-data-migration.tar"
+        || bytes == 0
+        || !crate::manifest::digest(&format!("sha256:{sha256}"))
+    {
+        return Err(Error::new(
+            "ownership",
+            "Machine migration ownership or backup metadata is invalid.",
+        ));
+    }
+    if record.get("migration").is_some() {
+        return Err(Error::new(
+            "machine_migration",
+            "A previous machine migration must be recovered before starting another.",
+        ));
+    }
+    let from = record["name"]
+        .as_str()
+        .ok_or_else(|| Error::new("ownership", "The active app machine is not recorded."))?
+        .to_owned();
+    let from_shared_home = record["shared_home"].as_bool() == Some(true);
+    let to = machine_name_for_sharing(owner, shared_home);
+    if from == to {
+        return Err(Error::new(
+            "machine_migration",
+            "The app machine already has the requested host-folder configuration.",
+        ));
+    }
+    let mut machines = managed_machine_names(&record, owner)?;
+    if !machines.contains(&to) {
+        machines.push(to.clone());
+    }
+    record["machines"] = serde_json::json!(machines);
+    record["name"] = serde_json::json!(to);
+    record["shared_home"] = serde_json::json!(shared_home);
+    record["state"] = serde_json::json!("migration_pending");
+    record["migration"] = serde_json::json!({
+        "from": from,
+        "from_shared_home": from_shared_home,
+        "to": to,
+        "backup": backup,
+        "bytes": bytes,
+        "sha256": sha256,
+    });
+    store.json("machine.json", &record)?;
+    Ok(from)
+}
+pub fn rollback_machine_migration(store: &Store) -> Result<Option<MachineMigration>> {
+    let Some(mut record) = read_machine_record(store)? else {
+        return Ok(None);
+    };
+    let Some(migration) = pending_machine_migration(store)? else {
+        return Ok(None);
+    };
+    record["name"] = serde_json::json!(migration.from);
+    record["shared_home"] = serde_json::json!(migration.from_shared_home);
+    record["state"] = serde_json::json!("ready");
+    record
+        .as_object_mut()
+        .expect("machine record object")
+        .remove("migration");
+    store.json("machine.json", &record)?;
+    Ok(Some(migration))
+}
+pub fn complete_machine_migration(store: &Store) -> Result<()> {
+    let mut record = read_machine_record(store)?
+        .ok_or_else(|| Error::new("ownership", "The app machine ownership record is missing."))?;
+    if record.get("migration").is_none() {
+        return Err(Error::new(
+            "machine_migration",
+            "There is no pending machine migration to complete.",
+        ));
+    }
+    record["state"] = serde_json::json!("ready");
+    record
+        .as_object_mut()
+        .expect("machine record object")
+        .remove("migration");
+    store.json("machine.json", &record)
+}
+pub async fn stop_machine(runner: &Runner, name: &str) -> Result<()> {
+    let mut local = runner.clone();
+    local.connection = None;
+    local.podman(&["machine", "stop", name], 180).await?;
+    Ok(())
+}
 fn find(name: &str, private: &Path) -> Option<PathBuf> {
     let executable = if cfg!(windows) {
         format!("{name}.exe")
@@ -319,32 +599,104 @@ pub async fn discover(
             ));
         }
     }
-    let machine = machine_name(owner);
+    let settings = store.settings()?;
+    let initial_shared_home = desired_shared_home(
+        owner,
+        settings.data_mount.is_some() || !settings.named_mounts.is_empty(),
+    );
+    let recorded = read_machine_record(store)?;
+    if recorded
+        .as_ref()
+        .is_some_and(|record| record["owner"] != owner)
+    {
+        return Err(Error::new(
+            "ownership",
+            "The app machine ownership record does not match this installation. Preserve it and repair setup.",
+        ));
+    }
+    let shared_home = recorded
+        .as_ref()
+        .is_some_and(|record| record["shared_home"].as_bool() == Some(true))
+        || (recorded.is_none() && initial_shared_home);
+    let machine = recorded
+        .as_ref()
+        .and_then(|record| record["name"].as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| machine_name_for_sharing(owner, shared_home));
+    if machine != machine_name_for_sharing(owner, shared_home) {
+        return Err(Error::new(
+            "ownership",
+            "The app machine record has an inconsistent host-folder configuration. Preserve it and repair setup.",
+        ));
+    }
+    let mut managed = if let Some(record) = &recorded {
+        managed_machine_names(record, owner)?
+    } else {
+        vec![machine.clone()]
+    };
+    if !managed.contains(&machine) {
+        managed.push(machine.clone());
+    }
     let mut list = runner.command();
     list.args(["machine", "list", "--format", "json"]);
     let machines: serde_json::Value = serde_json::from_slice(&execute(list, 30, &cancel).await?)
         .map_err(|_| Error::new("machine", "Cannot inspect Podman machines."))?;
+    if recorded.is_none()
+        && [machine_name(owner), shared_machine_name(owner)]
+            .iter()
+            .any(|name| {
+                machines.as_array().is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|entry| entry["Name"].as_str() == Some(name.as_str()))
+                })
+            })
+    {
+        return Err(Error::new(
+            "ownership",
+            "An app machine exists without an ownership record. Preserve it and repair setup.",
+        ));
+    }
     let existing = machines
         .as_array()
         .and_then(|a| a.iter().find(|m| m["Name"] == machine));
-    let record = store.data.join("machine.json");
-    let recorded = std::fs::read(&record)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-    if existing.is_some() && !recorded.is_some_and(|r| r["name"] == machine && r["owner"] == owner)
-    {
+    if existing.is_some() && recorded.is_none() {
         return Err(Error::new(
             "ownership",
             "A machine with this name exists without an app ownership record. Preserve it and repair setup.",
         ));
     }
+    let machine_entries = machines
+        .as_array()
+        .ok_or_else(|| Error::new("machine", "Cannot inspect Podman machines."))?;
+    for sibling in managed.iter().filter(|name| **name != machine) {
+        if machine_entries.iter().any(|entry| {
+            entry["Name"].as_str() == Some(sibling.as_str()) && entry["Running"] == true
+        }) {
+            let sibling_runner = Runner {
+                connection: Some(sibling.clone()),
+                ..runner.clone()
+            };
+            ensure_no_foreign_running_containers(&sibling_runner, owner).await?;
+            let mut stop = runner.command();
+            stop.args(["machine", "stop", sibling]);
+            execute(stop, 180, &cancel)
+                .await
+                .map_err(connection_blocked)?;
+        }
+    }
     if existing.is_none() {
         let artifact = delivery.machine.as_ref().ok_or_else(||Error::new("machine_image", "The verified machine image is missing. Configure runtime delivery or repair the installation."))?;
         let image = download(artifact, &store.cache.join("runtime"), &cancel).await?;
-        store.json(
-            "machine.json",
-            &serde_json::json!({"name":machine,"owner":owner,"state":"creating"}),
-        )?;
+        let mut record = recorded.unwrap_or_else(
+            || serde_json::json!({"name":machine,"owner":owner,"machines":managed}),
+        );
+        record["name"] = serde_json::json!(machine);
+        record["owner"] = serde_json::json!(owner);
+        record["shared_home"] = serde_json::json!(shared_home);
+        record["machines"] = serde_json::json!(managed);
+        record["state"] = serde_json::json!("creating");
+        store.json("machine.json", &record)?;
         let mut init = runner.command();
         init.args([
             "machine",
@@ -357,12 +709,14 @@ pub async fn discover(
             "6144",
             "--disk-size",
             "60",
-            "--volume",
-            "",
-            "--image",
-        ])
-        .arg(image)
-        .arg(&machine);
+        ]);
+        #[cfg(target_os = "macos")]
+        if shared_home {
+            let home = host_home()?;
+            init.args(["--volume"])
+                .arg(format!("{}:{}:rw", home.display(), home.display()));
+        }
+        init.arg("--image").arg(image).arg(&machine);
         execute(init, 600, &cancel).await?;
     }
     let mut inspect = runner.command();
@@ -387,10 +741,16 @@ pub async fn discover(
             .await
             .map_err(connection_blocked)?;
     }
-    store.json(
-        "machine.json",
-        &serde_json::json!({"name":machine,"owner":owner,"state":"ready"}),
-    )?;
+    let mut record = read_machine_record(store)?
+        .unwrap_or_else(|| serde_json::json!({"name":machine,"owner":owner,"machines":managed}));
+    record["name"] = serde_json::json!(machine);
+    record["owner"] = serde_json::json!(owner);
+    record["shared_home"] = serde_json::json!(shared_home);
+    record["machines"] = serde_json::json!(managed);
+    if record.get("migration").is_none() {
+        record["state"] = serde_json::json!("ready");
+    }
+    store.json("machine.json", &record)?;
     let runner = Runner {
         connection: Some(machine),
         ..runner
@@ -407,6 +767,73 @@ pub async fn discover(
         ));
     }
     Ok(runner)
+}
+fn container_is_running(container: &serde_json::Value) -> Result<bool> {
+    let state = container["State"]
+        .as_str()
+        .or_else(|| container["Status"].as_str())
+        .ok_or_else(|| {
+            Error::new(
+                "runtime_response",
+                "Cannot determine workload state before switching the app machine.",
+            )
+        })?
+        .to_ascii_lowercase();
+    if state == "running" || state.starts_with("up ") {
+        return Ok(true);
+    }
+    if [
+        "created",
+        "configured",
+        "exited",
+        "paused",
+        "removing",
+        "stopped",
+    ]
+    .iter()
+    .any(|known| {
+        state == *known
+            || state
+                .strip_prefix(known)
+                .is_some_and(|suffix| suffix.starts_with(' '))
+    }) {
+        return Ok(false);
+    }
+    Err(Error::new(
+        "runtime_response",
+        "Cannot determine workload state before switching the app machine.",
+    ))
+}
+pub async fn ensure_no_foreign_running_containers(runner: &Runner, owner: &str) -> Result<()> {
+    let containers = runner.json(&["ps", "--all", "--format", "json"]).await?;
+    let containers = containers.as_array().ok_or_else(|| {
+        Error::new(
+            "runtime_response",
+            "Cannot verify workloads before switching the app machine.",
+        )
+    })?;
+    for container in containers {
+        if !container_is_running(container)? {
+            continue;
+        }
+        let id = container["Id"]
+            .as_str()
+            .or_else(|| container["ID"].as_str())
+            .ok_or_else(|| {
+                Error::new(
+                    "runtime_response",
+                    "Cannot identify a running workload before switching the app machine.",
+                )
+            })?;
+        let details = runner.json(&["inspect", id]).await?;
+        if details[0]["Config"]["Labels"][crate::compose::OWNER_LABEL] != owner {
+            return Err(Error::new(
+                "foreign_workload",
+                "A non-desktop container is running in the app machine. Stop it manually before changing the host-folder mapping; its machine and data were left untouched.",
+            ));
+        }
+    }
+    Ok(())
 }
 /// On Apple Virtualization only one Podman VM can run at a time, so starting
 /// or contacting the app machine while another occupies the slot is the
@@ -602,6 +1029,14 @@ mod recovery {
         let owned = machine_name("e631fe6740eb4a1abb4e9faf78c1c51c");
         let machines = vec![machine(owned.as_str(), true), machine("idle-vm", false)];
         assert!(stop_targets(&machines, &owned).is_empty());
+    }
+    #[test]
+    fn machine_switch_requires_known_container_states() {
+        assert!(container_is_running(&serde_json::json!({"State":"running"})).unwrap());
+        assert!(container_is_running(&serde_json::json!({"Status":"Up 2 minutes"})).unwrap());
+        assert!(!container_is_running(&serde_json::json!({"State":"exited"})).unwrap());
+        assert!(container_is_running(&serde_json::json!({"State":"unknown"})).is_err());
+        assert!(container_is_running(&serde_json::json!({})).is_err());
     }
     #[test]
     fn only_actionable_connection_failures_map_to_busy() {

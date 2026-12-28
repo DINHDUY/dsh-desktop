@@ -89,6 +89,7 @@ fn desktop_compose_preserves_restrictions_and_owns_resources() {
         219,
         &compose::NetworkPolicy::default(),
         None,
+        &[],
     )
     .unwrap();
     let actual: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated).unwrap();
@@ -185,7 +186,7 @@ fn desktop_compose_preserves_restrictions_and_owns_resources() {
         }],
         cgnat_endpoints: vec![],
     };
-    let generated = compose::prepare(&r, "test-owner", 34567, 219, &policy, None).unwrap();
+    let generated = compose::prepare(&r, "test-owner", 34567, 219, &policy, None, &[]).unwrap();
     let actual: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated).unwrap();
     let rendered: Vec<Option<&str>> = actual["networks"]["default"]["x-podman.routes"]
         .as_sequence()
@@ -217,6 +218,7 @@ fn desktop_compose_preserves_restrictions_and_owns_resources() {
             219,
             &compose::NetworkPolicy::default(),
             None,
+            &[],
         )
         .is_err()
     );
@@ -232,6 +234,7 @@ fn desktop_compose_preserves_restrictions_and_owns_resources() {
             219,
             &compose::NetworkPolicy::default(),
             None,
+            &[],
         )
         .is_err()
     );
@@ -248,6 +251,7 @@ fn desktop_compose_preserves_restrictions_and_owns_resources() {
             219,
             &compose::NetworkPolicy::default(),
             None,
+            &[],
         )
         .is_err()
     );
@@ -740,7 +744,8 @@ fn data_mount_renders_one_bind_and_refuses_dangerous_paths() {
         34567,
         219,
         &compose::NetworkPolicy::default(),
-        Some(dir.path()),
+        Some(dir.path().to_str().unwrap()),
+        &[],
     )
     .unwrap();
     let actual: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated).unwrap();
@@ -753,8 +758,11 @@ fn data_mount_renders_one_bind_and_refuses_dangerous_paths() {
         volumes[0].as_str(),
         Some("deepseek-harness-dev-data:/home/dshuser/data")
     );
-    let expected_mount = format!("{}:/data:rw", dir.path().display());
-    assert_eq!(volumes[1].as_str(), Some(expected_mount.as_str()));
+    let mount = volumes[1].as_mapping().unwrap();
+    assert_eq!(mount["type"].as_str(), Some("bind"));
+    assert_eq!(mount["source"].as_str(), Some(dir.path().to_str().unwrap()));
+    assert_eq!(mount["target"].as_str(), Some("/data"));
+    assert_eq!(mount["read_only"].as_bool(), Some(false));
     // Without a mount the compose stays exactly as the source defines it.
     let plain = compose::prepare(
         &r,
@@ -763,6 +771,7 @@ fn data_mount_renders_one_bind_and_refuses_dangerous_paths() {
         219,
         &compose::NetworkPolicy::default(),
         None,
+        &[],
     )
     .unwrap();
     let volumes = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&plain).unwrap()["services"]["harness"]["volumes"]
@@ -782,8 +791,72 @@ fn data_mount_renders_one_bind_and_refuses_dangerous_paths() {
         compose::validate_data_mount(&dir.path().join("data").to_string_lossy(), &protected)
             .is_err()
     );
+    let special_path = "/tmp/folder:with-colon'quote";
+    let generated = compose::prepare(
+        &r,
+        "test-owner",
+        34567,
+        219,
+        &compose::NetworkPolicy::default(),
+        Some(special_path),
+        &[],
+    )
+    .unwrap();
+    let generated: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated).unwrap();
+    assert_eq!(
+        generated["services"]["harness"]["volumes"][1]["source"].as_str(),
+        Some(special_path)
+    );
     // A valid existing directory canonicalizes successfully.
     assert!(compose::validate_data_mount(&dir.path().to_string_lossy(), &protected).is_ok());
+}
+
+#[test]
+fn named_mounts_render_only_under_mnt_and_reject_duplicate_or_unsafe_names() {
+    use compose::NamedMount;
+    let mounts = vec![
+        NamedMount {
+            name: "projects".into(),
+            path: "/tmp/projects".into(),
+        },
+        NamedMount {
+            name: "archive".into(),
+            path: "/tmp/archive".into(),
+        },
+    ];
+    let generated = compose::prepare(
+        &release(),
+        "test-owner",
+        34567,
+        219,
+        &compose::NetworkPolicy::default(),
+        Some("/tmp/legacy"),
+        &mounts,
+    )
+    .unwrap();
+    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated).unwrap();
+    let volumes = doc["services"]["harness"]["volumes"].as_sequence().unwrap();
+    assert_eq!(volumes.len(), 4);
+    assert_eq!(volumes[1]["target"].as_str(), Some("/data"));
+    assert_eq!(volumes[2]["source"].as_str(), Some("/tmp/projects"));
+    assert_eq!(volumes[2]["target"].as_str(), Some("/mnt/projects"));
+    assert_eq!(volumes[3]["target"].as_str(), Some("/mnt/archive"));
+    assert_eq!(volumes[3]["read_only"].as_bool(), Some(false));
+    assert!(doc["services"]["guard"].get("volumes").is_none());
+    for name in ["..", "../data", "/home", "x/y", "white space"] {
+        assert!(
+            compose::validate_named_mounts(&[NamedMount {
+                name: name.into(),
+                path: "/tmp/x".into()
+            }])
+            .is_err()
+        );
+    }
+    assert!(compose::validate_named_mounts(&[mounts[0].clone(), mounts[0].clone()]).is_err());
+    assert!(
+        compose::validate_named_mounts(&vec![mounts[0].clone(); compose::NAMED_MOUNT_LIMIT + 1])
+            .is_err()
+    );
 }
 
 #[test]
@@ -835,7 +908,7 @@ fn cgnat_endpoints_route_one_specific_override_per_address() {
     assert_eq!(policy.cgnat_endpoints[0].address, "100.68.97.86/32");
     // The protected /10 blackhole survives; the firewall restricts the /32
     // route to the listed services, and the route override stays per address.
-    let generated = compose::prepare(&r, "test-owner", 34567, 219, &policy, None).unwrap();
+    let generated = compose::prepare(&r, "test-owner", 34567, 219, &policy, None, &[]).unwrap();
     let actual: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated).unwrap();
     let routes: Vec<String> = actual["networks"]["default"]["x-podman.routes"]
         .as_sequence()

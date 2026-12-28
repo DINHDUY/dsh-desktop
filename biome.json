@@ -6,6 +6,12 @@
     "includes": ["**", "!Cargo.lock", "!pnpm-lock.yaml", "!resources"]
   },
   "formatter": { "indentStyle": "space", "indentWidth": 2 },
-  "linter": { "enabled": true, "rules": { "preset": "recommended" } },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "style": { "noDescendingSpecificity": "off" }
+    }
+  },
   "javascript": { "formatter": { "quoteStyle": "double" } }
 }

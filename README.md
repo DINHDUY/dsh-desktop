@@ -2,6 +2,8 @@
 
 A Tauri application that starts an app-owned Podman sandbox and opens its existing authenticated web interface. The native controller owns runtime setup, resource isolation, image archives and recovery. The container WebView has no native commands; the bundled startup interface owns setup controls.
 
+See the [deployment architecture](.github/modernize/assessment/engines/facts/architecture-diagram.md) for the guard and harness containers, network boundaries, and sandbox lifecycle.
+
 The icon reuses the existing DeepSeek Harness artwork. Its [MIT notice](resources/notices/DeepSeek-MIT.txt) is included in application resources; standalone runtime helpers carry their own sources and notices.
 
 This repository is independent of the parent Harness checkout. Use this directory's scripts and lockfiles. Development/release preparation reads the sibling sandbox compose (`../deepseek-sandbox/podman-compose.yml`, outside this repository); installed applications use packaged resources. The [implementation plan](docs/PLAN.md) remains the acceptance criteria.
@@ -43,9 +45,9 @@ For a development image bundle with a provisioned Podman connection and the sibl
 
 ## Runtime and data
 
-The desktop selects Podman 6.1.x and podman-compose 1.6.0 explicitly. It verifies and installs a matching packaged helper without network access, or selects the configured verified tools distribution. macOS/Windows use a dedicated rootless machine; Linux requires rootless Podman. Compose substitutes only desktop images, loopback binding and resource ownership while preserving source restrictions. It omits the source restart policy so window-close shutdown is respected. Startup rejects unsupported effective restrictions, including enabled IPv6 and missing blackhole routes.
+The desktop selects Podman 6.1.x and podman-compose 1.6.0 explicitly. It verifies and installs a matching packaged helper without network access, or selects the configured verified tools distribution. macOS/Windows use a dedicated rootless machine; Linux requires rootless Podman. Compose substitutes only desktop images, loopback binding and resource ownership while preserving source restrictions. It omits the source restart policy so stopped containers are not automatically restarted. Startup rejects unsupported effective restrictions, including enabled IPv6 and missing blackhole routes.
 
-Settings, lifecycle journals and session backups live in the OS application-data directory. Recovery image tars live in the OS cache directory. Sessions live in the desktop's labelled named volume, never in the cache. No global image or volume pruning occurs. Closing a window stops owned containers unless background mode is selected; the app leaves machines running to preserve other workloads. A second launch focuses the existing window.
+Settings, lifecycle journals and session backups live in the OS application-data directory. Recovery image tars live in the OS cache directory. Sessions live in the desktop's labelled named volume, never in the cache. No global image or volume pruning occurs. Closing a window while the sandbox is ready hides it to the system tray; choosing Quit stops the owned containers. The app leaves machines running to preserve other workloads. A second launch focuses the existing window.
 
 Container updates validate an embedded Ed25519 public key, both coherent architectures, desktop compatibility and monotonic sequence. They stage all images before recording readiness and activate only on startup or explicit restart. Verified local images can stage recovery archives without registry access. Shared image identities count once against retention budgets. Activation stops volume writers and exports a consistent backup. Recovery retains a failed-data copy and restores data before launching the old image set. Failed recovery and missing persistent volumes remain visible; the app refuses empty replacements. Native updates verify downloaded artifacts before stopping the sandbox.
 

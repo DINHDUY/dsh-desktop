@@ -1,14 +1,21 @@
 import { describe, expect, it } from "vitest";
+import { copy } from "../src/copy";
 import {
+  absoluteFolderPath,
   actions,
+  dataMountView,
+  displayView,
   isCgnat,
   isPrivate,
+  mountRowState,
   parsePorts,
   recoveryAction,
   type Status,
+  stepProgress,
   updateText,
   validBlock,
   validEndpoint,
+  validMountName,
 } from "../src/model";
 
 const base: Status = {
@@ -42,6 +49,95 @@ describe("setup actions", () => {
       start: true,
       restart: false,
     });
+  });
+  it("accepts absolute POSIX and Windows drive paths but rejects UNC paths", () => {
+    expect(absoluteFolderPath("/tmp/alice/data")).toBe(true);
+    expect(absoluteFolderPath("C:\\Users\\alice\\data")).toBe(true);
+    expect(absoluteFolderPath("D:/shared/data")).toBe(true);
+    expect(absoluteFolderPath("\\\\server\\share\\data")).toBe(false);
+    expect(absoluteFolderPath("relative/data")).toBe(false);
+  });
+  it("distinguishes a live host mount from a pending or stopped one", () => {
+    const ready = { ...base, phase: "ready" } satisfies Status;
+    expect(dataMountView("/new", "/new", ready)).toEqual({
+      rows: [{ path: "/new", state: "Active" }],
+      notice: copy.dataMountActiveNotice,
+    });
+    expect(dataMountView("/new", "/old", ready)).toEqual({
+      rows: [
+        { path: "/old", state: "Active" },
+        { path: "/new", state: "Saved — restart required" },
+      ],
+      notice: copy.dataMountPending,
+    });
+    expect(dataMountView(null, "/old", ready)).toEqual({
+      rows: [{ path: "/old", state: "Active" }],
+      notice: copy.dataMountRemovedPending,
+    });
+    expect(dataMountView(null, null, ready).rows).toEqual([]);
+    expect(dataMountView("/new", "/new", base)).toEqual({
+      rows: [{ path: "/new", state: "Saved" }],
+      notice: copy.dataMountStopped,
+    });
+    expect(
+      dataMountView("/new", "/old", { ...base, phase: "starting" }),
+    ).toEqual({
+      rows: [{ path: "/new", state: "Saved" }],
+      notice: copy.dataMountNotReady,
+    });
+    expect(
+      dataMountView("/new", "/new", {
+        ...ready,
+        failure: { code: "controller", message: "Unavailable" },
+      }),
+    ).toEqual({
+      rows: [{ path: "/new", state: "Saved" }],
+      notice: copy.dataMountUnknown,
+    });
+    expect(
+      dataMountView("/new", "/new", {
+        ...ready,
+        failure: { code: "update", message: "Update check failed" },
+      }).rows[0].state,
+    ).toBe("Active");
+  });
+  it("shows active, replacement and removed named mounts distinctly", () => {
+    const ready = { ...base, phase: "ready" } satisfies Status;
+    expect(validMountName("projects-1.data")).toBe(true);
+    for (const name of [
+      "",
+      "../escape",
+      "/data",
+      ".hidden",
+      "a/b",
+      "a".repeat(65),
+    ])
+      expect(validMountName(name)).toBe(false);
+    expect(mountRowState("/new", "/new", ready)).toEqual({
+      state: "Active",
+      activePath: null,
+    });
+    expect(mountRowState("/new", "/old", ready)).toEqual({
+      state: "Saved — restart required",
+      activePath: "/old",
+    });
+    expect(mountRowState(null, "/old", ready)).toEqual({
+      state: "Active — removal pending",
+      activePath: "/old",
+    });
+    expect(mountRowState(null, null, ready)).toEqual({
+      state: "Not mapped",
+      activePath: null,
+    });
+    expect(mountRowState("/new", "/old", { ...base, phase: "failed" })).toEqual(
+      { state: "Saved", activePath: null },
+    );
+    expect(
+      mountRowState("/new", "/old", {
+        ...ready,
+        failure: { code: "controller", message: "Unavailable" },
+      }),
+    ).toEqual({ state: "Saved", activePath: null });
   });
   it("pre-checks blocks without accepting hostnames or broad host routes", () => {
     expect(validBlock("172.20.0.0/16")).toBe(true);
@@ -136,5 +232,76 @@ describe("recovery actions", () => {
     expect(recoveryAction(f("cancelled"))).toBeNull();
     expect(recoveryAction(f("ownership_conflict"))).toBeNull();
     expect(recoveryAction(f(""))).toBeNull();
+  });
+});
+
+describe("startup display states", () => {
+  const s = (over: Partial<Status>): Status => ({ ...base, ...over });
+  it("agrees headline, icon and semantics with the lifecycle state", () => {
+    expect(displayView(s({ phase: "ready" }))).toMatchObject({
+      icon: "ready",
+      title: copy.states.running.title,
+      busy: false,
+    });
+    const starting = displayView(
+      s({ phase: "starting", steps: [{ id: "containers", state: "running" }] }),
+    );
+    expect(starting).toMatchObject({
+      icon: "activity",
+      title: copy.states.starting.title,
+      busy: true,
+    });
+    // The supporting line describes the active step in plain language.
+    expect(starting.supporting).toBe(copy.activities.containers);
+    expect(displayView(s({ phase: "stopping" }))).toMatchObject({
+      title: copy.states.stopping.title,
+      icon: "activity",
+    });
+    expect(displayView(s({ phase: "recovering" }))).toMatchObject({
+      title: copy.states.recovering.title,
+      busy: true,
+    });
+  });
+  it("presents recoverable failures with a plain title and error icon", () => {
+    const view = displayView(
+      s({
+        phase: "failed",
+        failure: {
+          code: "connection_busy",
+          message: "machine start timed out",
+        },
+      }),
+    );
+    expect(view).toMatchObject({ icon: "error" });
+    expect(view.title).toBe(copy.failures.connection_busy.title);
+    expect(view.supporting).toContain("pause another Podman workload");
+  });
+  it("falls back to neutral failure copy for unknown codes", () => {
+    const view = displayView(
+      s({
+        phase: "failed",
+        failure: { code: "ownership_conflict", message: "x" },
+      }),
+    );
+    expect(view.icon).toBe("error");
+    expect(view.title).toBe(copy.states.failureDefault.title);
+    expect(view.supporting).toBe(copy.states.failureDefault.supporting);
+  });
+  it("reports honest step-based progress", () => {
+    const running = [
+      { id: "podman" as const, state: "done" as const },
+      { id: "images" as const, state: "running" as const },
+    ];
+    expect(stepProgress(s({ steps: running }), false)).toEqual({
+      current: 2,
+      total: 2,
+      done: 1,
+    });
+    // An in-flight start command counts as step one before any status lands.
+    expect(stepProgress(s({ steps: [] }), true)).toEqual({
+      current: 1,
+      total: 0,
+      done: 0,
+    });
   });
 });

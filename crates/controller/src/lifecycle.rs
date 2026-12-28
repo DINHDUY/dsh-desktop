@@ -207,7 +207,8 @@ impl Controller {
         self.status.restart_required = phase == Phase::Ready
             && (self.settings.applied_network.as_ref() != Some(&self.settings.network_policy)
                 || self.settings.applied_data_mount.as_deref()
-                    != self.settings.data_mount.as_deref());
+                    != self.settings.data_mount.as_deref()
+                || self.settings.applied_named_mounts != self.settings.named_mounts);
         self.status.phase = phase;
         if let Some(observer) = &self.observer {
             observer(&self.status);
@@ -288,6 +289,7 @@ impl Controller {
     async fn start_inner(&mut self) -> Result<String> {
         self.transition(Phase::Provisioning);
         self.step(Step::Podman, StepState::Running);
+        self.container_named_mounts()?;
         if let Some(runner) = &mut self.runner {
             runner.cancel = self.cancel.clone();
         }
@@ -324,6 +326,7 @@ impl Controller {
         if let Some(runner) = &mut self.runner {
             runner.cancel = self.cancel.clone();
         }
+        self.ensure_machine_share().await?;
         self.step(Step::Podman, StepState::Done);
         self.recover_transaction().await?;
         // A first start adopts the packaged bundle. A development build also
@@ -367,6 +370,12 @@ impl Controller {
     async fn launch(&mut self, release: &Release) -> Result<String> {
         release.validate(platform()?, env!("CARGO_PKG_VERSION"), self.development)?;
         let data_mount = self.settings.data_mount.clone();
+        let named_mounts = self.settings.named_mounts.clone();
+        let container_named_mounts = self.container_named_mounts()?;
+        let container_data_mount = data_mount
+            .as_deref()
+            .map(|path| runtime::container_data_mount_path(std::path::Path::new(path)))
+            .transpose()?;
         self.transition(Phase::Importing);
         self.step(Step::Images, StepState::Running);
         images::ensure(
@@ -396,7 +405,8 @@ impl Controller {
             port,
             subnet,
             &policy,
-            data_mount.as_deref().map(std::path::Path::new),
+            container_data_mount.as_deref(),
+            &container_named_mounts,
         )?;
         let path = self.store.data.join("compose.yml");
         atomic(&path, rendered.as_bytes())?;
@@ -437,10 +447,12 @@ impl Controller {
         // Only a verified launch records the settings as applied; a failed
         // startup keeps the desired settings pending and the sessions intact.
         let applied = self.settings.applied_network.as_ref() != Some(&policy)
-            || self.settings.applied_data_mount.as_deref() != data_mount.as_deref();
+            || self.settings.applied_data_mount.as_deref() != data_mount.as_deref()
+            || self.settings.applied_named_mounts != named_mounts;
         if applied {
             self.settings.applied_network = Some(policy);
             self.settings.applied_data_mount = data_mount;
+            self.settings.applied_named_mounts = named_mounts;
             self.store.save(&self.settings)?;
         }
         self.step(Step::Health, StepState::Running);
@@ -474,6 +486,7 @@ impl Controller {
                     path,
                     &[self.store.data.clone(), self.store.cache.clone()],
                 )?;
+                runtime::container_data_mount_path(&canonical)?;
                 Some(canonical.to_string_lossy().into_owned())
             }
         };
@@ -482,6 +495,192 @@ impl Controller {
         let phase = self.status.phase.clone();
         self.transition(phase);
         Ok(())
+    }
+    /// Add, replace, or remove a named host folder without changing the running container.
+    pub fn set_named_mount(&mut self, name: &str, path: Option<&str>) -> Result<()> {
+        let mut mounts = self.settings.named_mounts.clone();
+        let index = mounts.iter().position(|mount| mount.name == name);
+        if let Some(path) = path {
+            let canonical = compose::validate_data_mount(
+                path,
+                &[self.store.data.clone(), self.store.cache.clone()],
+            )?;
+            runtime::container_data_mount_path(&canonical)?;
+            let mount = compose::NamedMount {
+                name: name.to_owned(),
+                path: canonical
+                    .to_str()
+                    .ok_or_else(|| Error::invalid("The folder path is not valid UTF-8."))?
+                    .to_owned(),
+            };
+            if let Some(index) = index {
+                mounts[index] = mount;
+            } else {
+                mounts.push(mount);
+            }
+        } else if let Some(index) = index {
+            mounts.remove(index);
+        } else {
+            return Err(Error::invalid("The named host folder was not found."));
+        }
+        mounts.sort_by(|a, b| a.name.cmp(&b.name));
+        compose::validate_named_mounts(&mounts)?;
+        let mut settings = self.settings.clone();
+        settings.named_mounts = mounts;
+        self.store.save(&settings)?;
+        self.settings = settings;
+        self.transition(self.status.phase.clone());
+        Ok(())
+    }
+    fn container_named_mounts(&self) -> Result<Vec<compose::NamedMount>> {
+        compose::validate_named_mounts(&self.settings.named_mounts)?;
+        self.settings
+            .named_mounts
+            .iter()
+            .map(|mount| {
+                let canonical = compose::validate_data_mount(
+                    &mount.path,
+                    &[self.store.data.clone(), self.store.cache.clone()],
+                )?;
+                if canonical.to_str() != Some(mount.path.as_str()) {
+                    return Err(Error::invalid(
+                        "A saved host folder changed location. Select it again.",
+                    ));
+                }
+                Ok(compose::NamedMount {
+                    name: mount.name.clone(),
+                    path: runtime::container_data_mount_path(&canonical)?,
+                })
+            })
+            .collect()
+    }
+    async fn ensure_machine_share(&mut self) -> Result<()> {
+        if !cfg!(target_os = "macos") {
+            return Ok(());
+        }
+        if let Some(migration) = runtime::pending_machine_migration(&self.store)? {
+            let backup = self.store.data.join(&migration.backup);
+            let checksum = match crate::manifest::file_checksum(&backup) {
+                Ok(checksum) => checksum,
+                Err(error) => return self.recover_machine_migration(error, true).await,
+            };
+            if checksum != (migration.bytes, migration.sha256) {
+                return self
+                    .recover_machine_migration(
+                        Error::new(
+                            "machine_migration",
+                            "The session backup checksum does not match. The previous Podman machine is preserved; repair migration before retrying.",
+                        ),
+                        true,
+                    )
+                    .await;
+            }
+            if let Err(error) = self.restore(&migration.backup).await {
+                return self.recover_machine_migration(error, false).await;
+            }
+            runtime::complete_machine_migration(&self.store)?;
+            std::fs::remove_file(backup).map_err(Error::io)?;
+        }
+        let desired_shared_home =
+            self.settings.data_mount.is_some() || !self.settings.named_mounts.is_empty();
+        if runtime::machine_shares_home(&self.store)? == desired_shared_home {
+            return Ok(());
+        }
+        let owner = self.settings.owner.clone();
+        self.prepare_volume().await?;
+        self.stop_owned().await?;
+        runtime::ensure_no_foreign_running_containers(self.runner()?, &owner).await?;
+        let backup_name = "machine-data-migration.tar";
+        let backup_path = self.store.data.join(backup_name);
+        match std::fs::remove_file(&backup_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::io(error)),
+        }
+        self.export(backup_name).await?;
+        std::fs::File::open(&backup_path)
+            .and_then(|file| file.sync_all())
+            .map_err(Error::io)?;
+        let (bytes, sha256) = crate::manifest::file_checksum(&backup_path)?;
+        let source = runtime::begin_machine_migration(
+            &self.store,
+            &owner,
+            desired_shared_home,
+            backup_name,
+            bytes,
+            &sha256,
+        )?;
+        if let Err(error) = runtime::stop_machine(self.runner()?, &source).await {
+            return self.recover_machine_migration(error, false).await;
+        }
+        self.runner = None;
+        let discovered = runtime::discover(
+            &self.store,
+            self.resources
+                .parent()
+                .ok_or_else(|| Error::invalid("Missing runtime resource directory."))?,
+            &owner,
+            &self.delivery,
+            self.cancel.clone(),
+        )
+        .await;
+        self.runner = match discovered {
+            Ok(runner) => Some(runner),
+            Err(error) => return self.recover_machine_migration(error, false).await,
+        };
+        if let Err(error) = self.restore(backup_name).await {
+            return self.recover_machine_migration(error, false).await;
+        }
+        runtime::complete_machine_migration(&self.store)?;
+        std::fs::remove_file(backup_path).map_err(Error::io)?;
+        Ok(())
+    }
+    async fn recover_machine_migration(
+        &mut self,
+        original: Error,
+        preserve_backup: bool,
+    ) -> Result<()> {
+        let Some(migration) = runtime::rollback_machine_migration(&self.store)? else {
+            return Err(original);
+        };
+        self.runner = None;
+        let resources = self
+            .resources
+            .parent()
+            .ok_or_else(|| Error::invalid("Missing runtime resource directory."))?;
+        match runtime::discover(
+            &self.store,
+            resources,
+            &self.settings.owner,
+            &self.delivery,
+            CancellationToken::new(),
+        )
+        .await
+        {
+            Ok(runner) => self.runner = Some(runner),
+            Err(recovery) => {
+                return Err(Error::new(
+                    "machine_migration",
+                    format!(
+                        "{} The previous Podman machine could not be resumed: {}",
+                        original.message, recovery.message
+                    ),
+                ));
+            }
+        }
+        if let Err(recovery) = self.prepare_volume().await {
+            return Err(Error::new(
+                "machine_migration",
+                format!(
+                    "{} The previous session volume could not be verified: {}",
+                    original.message, recovery.message
+                ),
+            ));
+        }
+        if !preserve_backup {
+            std::fs::remove_file(self.store.data.join(migration.backup)).map_err(Error::io)?;
+        }
+        Err(original)
     }
     /// The effective data mount recorded by the last verified launch.
     pub fn applied_data_mount(&self) -> Option<&str> {
@@ -1032,16 +1231,41 @@ impl Controller {
                 .as_array()
                 .ok_or_else(|| Error::new("isolation", "Cannot inspect container mounts."))?;
             // Exactly one persistent volume mount at the session path for the
-            // harness, plus at most the user's own /data bind mount when
-            // configured. The guard has no persistent storage. Every other
-            // mount type fails closed.
-            let data = self.settings.data_mount.as_deref();
-            let expected_binds = usize::from(!guard && data.is_some());
+            // harness, plus only the configured host bind mounts.
+            // The guard has no persistent storage.
+            let data_source = self
+                .settings
+                .data_mount
+                .as_deref()
+                .map(|path| runtime::container_data_mount_path(std::path::Path::new(path)))
+                .transpose()?;
+            let named_mounts = self.container_named_mounts()?;
+            let mut expected_binds = std::collections::BTreeSet::new();
+            if !guard {
+                if let Some(source) = data_source.as_ref() {
+                    expected_binds.insert((source.clone(), "/data".to_owned()));
+                }
+                for mount in &named_mounts {
+                    expected_binds.insert((mount.path.clone(), format!("/mnt/{}", mount.name)));
+                }
+            }
             let binds = mounts
                 .iter()
                 .filter(|m| m["Type"] == "bind")
                 .collect::<Vec<_>>();
-            if binds.len() != expected_binds {
+            let actual_binds = binds
+                .iter()
+                .filter_map(|m| {
+                    Some((
+                        m["Source"].as_str()?.to_owned(),
+                        m["Destination"].as_str()?.to_owned(),
+                    ))
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            if binds.len() != expected_binds.len()
+                || actual_binds != expected_binds
+                || binds.iter().any(|m| m["RW"] != true)
+            {
                 return Err(Error::new(
                     "isolation",
                     "The container has an unexpected host mount.",
@@ -1059,9 +1283,6 @@ impl Controller {
                     m["Type"] == "volume"
                         && (m["Name"] != self.volume() || m["Destination"] != "/home/dshuser/data")
                 })
-                || binds
-                    .iter()
-                    .any(|m| m["Destination"] != "/data" || m["Source"].as_str() != data)
             {
                 return Err(Error::new(
                     "isolation",
@@ -1351,6 +1572,12 @@ impl Controller {
                 &[
                     "volume",
                     "create",
+                    // The sandbox image's dshuser owns its session directory.
+                    // Podman volume exports omit the root directory metadata.
+                    "--uid",
+                    "10001",
+                    "--gid",
+                    "10001",
                     "--label",
                     &format!("{}={}", compose::OWNER_LABEL, self.settings.owner),
                     &self.volume(),

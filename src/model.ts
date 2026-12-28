@@ -1,5 +1,13 @@
 import { copy } from "./copy";
-export type Phase = keyof typeof copy.phases;
+export type Phase =
+  | "idle"
+  | "provisioning"
+  | "importing"
+  | "starting"
+  | "ready"
+  | "stopping"
+  | "recovering"
+  | "failed";
 export type StepId = keyof typeof copy.steps;
 export type StepState = "pending" | "running" | "done" | "failed";
 /** One lifecycle step as reported by the native controller. */
@@ -60,6 +68,77 @@ export function validBlock(text: string): boolean {
     /^\d{1,2}$/.test(bits ?? "") &&
     Number(bits) <= 32
   );
+}
+/** Accept POSIX paths and local Windows drive paths, but not UNC shares. */
+export function absoluteFolderPath(text: string): boolean {
+  return text.startsWith("/") || /^[A-Za-z]:[\\/]/.test(text);
+}
+export function dataMountView(
+  configured: string | null,
+  applied: string | null,
+  status: Pick<Status, "phase" | "failure">,
+): { rows: { path: string; state: string }[]; notice: string } {
+  const ready =
+    status.phase === "ready" && status.failure?.code !== "controller";
+  if (!ready) {
+    return {
+      rows: configured
+        ? [{ path: configured, state: copy.dataMountSaved }]
+        : [],
+      notice:
+        status.failure?.code === "controller"
+          ? copy.dataMountUnknown
+          : status.phase === "idle"
+            ? copy.dataMountStopped
+            : copy.dataMountNotReady,
+    };
+  }
+  const rows: { path: string; state: string }[] = applied
+    ? [{ path: applied, state: copy.dataMountActive }]
+    : [];
+  if (configured !== applied) {
+    if (configured)
+      rows.push({ path: configured, state: copy.dataMountPendingState });
+    return {
+      rows,
+      notice: configured ? copy.dataMountPending : copy.dataMountRemovedPending,
+    };
+  }
+  return {
+    rows,
+    notice: configured ? copy.dataMountActiveNotice : copy.dataMountNone,
+  };
+}
+export interface NamedMount {
+  name: string;
+  path: string;
+}
+export function validMountName(name: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name);
+}
+export function mountRowState(
+  configured: string | null,
+  applied: string | null,
+  status: Pick<Status, "phase" | "failure">,
+): { state: string; activePath: string | null } {
+  const ready =
+    status.phase === "ready" && status.failure?.code !== "controller";
+  if (!ready)
+    return {
+      state: configured ? copy.dataMountSaved : copy.mountNotMapped,
+      activePath: null,
+    };
+  if (configured === applied)
+    return {
+      state: configured ? copy.dataMountActive : copy.mountNotMapped,
+      activePath: null,
+    };
+  return {
+    state: configured
+      ? copy.dataMountPendingState
+      : copy.namedMountRemovalPending,
+    activePath: applied,
+  };
 }
 /** True inside RFC1918 private space, the ordinary exception channel. */
 export function isPrivate(text: string): boolean {
@@ -123,7 +202,7 @@ export function validEndpoint(
 }
 /** Derive enabled actions from observable lifecycle state. */
 /** One-click first-run remediation offered next to a failure alert.
- * The label is display-only; the native controller validates and executes. */
+ * Labels are display-only; the native controller validates and executes. */
 export interface RecoveryAction {
   kind: "podmanInstall" | "helperInstall" | "stopMachine";
   label: string;
@@ -137,17 +216,127 @@ export function recoveryAction(failure: {
   switch (failure.code) {
     // Podman is absent and the verified installer was handed to the OS.
     case "authorization_required":
-      return { kind: "podmanInstall", label: "Install Podman" };
+      return { kind: "podmanInstall", label: copy.recovery.podmanInstall };
     // The pinned compose helper could not be resolved at all.
     case "provider_missing":
-      return { kind: "helperInstall", label: "Install compose helper" };
+      return { kind: "helperInstall", label: copy.recovery.helperInstall };
     // Only one Podman VM can run at a time on this platform; stopping the
     // foreign machine frees the slot for the app machine.
     case "connection_busy":
-      return { kind: "stopMachine", label: "Stop the other Podman machine" };
+      return { kind: "stopMachine", label: copy.recovery.stopMachine };
     default:
       return null;
   }
+}
+/** Failure codes whose condition is stable and documented: they present a
+ * plain-language cause, a session-safety statement, and a primary action. */
+const RECOVERABLE_CODES = new Set([
+  "authorization_required",
+  "provider_missing",
+  "connection_busy",
+]);
+/** Plain-language cause of a known first-run failure code, or null. */
+export function failureText(
+  code: string,
+): { title: string; supporting: string } | null {
+  if (Object.hasOwn(copy.failures, code))
+    return copy.failures[code as keyof typeof copy.failures];
+  return null;
+}
+/** Icon/semantics of the single prominent status card. Every visual state
+ * derives from one display state so headline and indicator always agree. */
+export interface Display {
+  icon: "opening" | "activity" | "ready" | "stopped" | "error";
+  title: string;
+  supporting: string;
+  busy: boolean;
+}
+/** Derives the startup card presentation from one lifecycle state: title,
+ * supporting sentence, icon semantics and busy flag always agree. */
+export function displayView(status: Status): Display {
+  const failure = status.failure;
+  if (failure !== null) {
+    const known = RECOVERABLE_CODES.has(failure.code)
+      ? failureText(failure.code)
+      : null;
+    const copyState = known ?? copy.states.failureDefault;
+    return {
+      icon: "error",
+      title: copyState.title,
+      supporting: copyState.supporting,
+      busy: false,
+    };
+  }
+  const steps = status.steps ?? [];
+  switch (status.phase) {
+    case "idle":
+      return {
+        icon: "stopped",
+        title: copy.states.running.title,
+        supporting: copy.states.running.supporting,
+        busy: false,
+      };
+    case "provisioning":
+    case "importing":
+    case "starting":
+    case "stopping":
+    case "recovering": {
+      const activity = steps.find((entry) => entry.state === "running");
+      const supporting =
+        activity !== undefined && Object.hasOwn(copy.activities, activity.id)
+          ? copy.activities[activity.id as StepId]
+          : copy.states[status.phase].supporting;
+      return {
+        icon: "activity",
+        title: copy.states[status.phase].title,
+        supporting,
+        busy: true,
+      };
+    }
+    case "ready": {
+      // A reported Ready release is running; the window presents it either
+      // as the fresh "opening automatically" moment or the management view.
+      return {
+        icon: "ready",
+        title: copy.states.running.title,
+        supporting: copy.states.running.supporting,
+        busy: false,
+      };
+    }
+    case "failed":
+      return {
+        icon: "error",
+        title: copy.states.failure.title,
+        supporting:
+          status.failure === null ? copy.states.failureDefault.supporting : "",
+        busy: false,
+      };
+  }
+}
+/** Step ordinal for the progress summary: first unfinished step, else the
+ * total. `pendingOperation` counts an in-flight start command as step 1 so
+ * the pre-response window never shows all steps waiting. */
+export function stepProgress(status: Status, pendingOperation: boolean) {
+  const steps = status.steps ?? [];
+  for (const [index, entry] of steps.entries()) {
+    if (entry.state === "running" || entry.state === "failed")
+      return {
+        current: index + 1,
+        total: steps.length,
+        done: doneCount(steps),
+      };
+  }
+  const done = doneCount(steps);
+  if (pendingOperation) return { current: 1, total: steps.length, done: 0 };
+  // Nothing running: the summary points at the next step to come.
+  return {
+    current: Math.min(done + 1, steps.length || 1),
+    total: steps.length,
+    done,
+  };
+}
+function doneCount(steps: StepEntry[]): number {
+  return steps.filter((entry) => entry.state === "done").length;
 }
 export function actions(status: Status) {
   const busy = !["idle", "ready", "failed"].includes(status.phase);

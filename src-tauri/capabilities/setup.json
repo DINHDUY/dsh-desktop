@@ -5,6 +5,7 @@
   "windows": ["setup"],
   "permissions": [
     "core:default",
+    "dialog:allow-open",
     "allow-status",
     "allow-start",
     "allow-stop",

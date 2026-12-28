@@ -449,6 +449,39 @@ pub fn validate_data_mount(
     Ok(canonical)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedMount {
+    pub name: String,
+    pub path: String,
+}
+
+pub const NAMED_MOUNT_LIMIT: usize = 32;
+
+pub fn validate_named_mounts(mounts: &[NamedMount]) -> Result<()> {
+    let mut names = BTreeSet::new();
+    if mounts.len() > NAMED_MOUNT_LIMIT {
+        return Err(invalid("too many host folders"));
+    }
+    for mount in mounts {
+        let name = mount.name.as_bytes();
+        if name.is_empty()
+            || name.len() > 64
+            || !name[0].is_ascii_alphanumeric()
+            || !name
+                .iter()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+            || !names.insert(&mount.name)
+            || mount.path.is_empty()
+            || mount.path.len() > 4096
+            || mount.path.chars().any(char::is_control)
+        {
+            return Err(invalid("a host folder mapping"));
+        }
+    }
+    Ok(())
+}
+
 /// Denial keys for every service regardless of role. Capabilities and
 /// network attachment are decided per service below: the guard is the only
 /// service that may carry `cap_add`, and the harness the only one that may
@@ -476,7 +509,8 @@ const DENIED_RENDERED_KEYS: &[&str] = &["ports", "command", "entrypoint"];
 /// Narrowly specializes the source; unsupported additional privileges fail closed.
 /// `policy` may only add explicit user exceptions to the protected baseline;
 /// it can never remove or weaken a baseline restriction. `data_mount` adds one
-/// user-owned bind mount at `/data`; the session volume is always kept.
+/// user-owned bind mount at `/data`; named mounts are limited to `/mnt/<name>`.
+/// The session volume is always kept.
 /// The approved topology is exactly `guard` + `harness`: the guard owns the
 /// single network attachment, the loopback publication and the egress
 /// firewall; the harness shares the guard's network namespace and starts
@@ -487,11 +521,13 @@ pub fn prepare(
     port: u16,
     subnet_octet: u8,
     policy: &NetworkPolicy,
-    data_mount: Option<&std::path::Path>,
+    data_mount: Option<&str>,
+    named_mounts: &[NamedMount],
 ) -> Result<String> {
     if !crate::manifest::identifier(owner) || port == 0 {
         return Err(bad());
     }
+    validate_named_mounts(named_mounts)?;
     let firewall = crate::firewall::compile(policy, subnet_octet)?;
     let mut doc: Value = serde_yaml_ng::from_str(&release.compose).map_err(|_| bad())?;
     let root = map(&mut doc)?;
@@ -587,15 +623,22 @@ pub fn prepare(
             }) {
                 return Err(bad());
             }
-            if let Some(source) = data_mount {
-                let text = source.to_string_lossy();
-                // YAML short syntax tolerates neither quotes nor newlines inside
-                // the source; the validator rejects control characters already.
-                if text.contains('"') || text.contains('\'') || text.contains('\n') {
-                    return Err(bad());
-                }
+            if data_mount.is_some() || !named_mounts.is_empty() {
                 let mut volumes = mounts.to_vec();
-                volumes.push(value(&format!("{text}:/data:rw")));
+                let mut add_mount = |source: &str, target: &str| {
+                    let mut mount = Mapping::new();
+                    set(&mut mount, "type", value("bind"));
+                    set(&mut mount, "source", value(source));
+                    set(&mut mount, "target", value(target));
+                    set(&mut mount, "read_only", Value::Bool(false));
+                    volumes.push(Value::Mapping(mount));
+                };
+                if let Some(text) = data_mount {
+                    add_mount(text, "/data");
+                }
+                for mount in named_mounts {
+                    add_mount(&mount.path, &format!("/mnt/{}", mount.name));
+                }
                 set(conf, "volumes", Value::Sequence(volumes));
             }
         }

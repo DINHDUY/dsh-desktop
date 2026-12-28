@@ -84,7 +84,27 @@ fn check(condition: bool, message: &str) -> Result<()> {
     }
 }
 
-async fn scenario(controller: &mut Controller, guard: &mut Cleanup) -> Result<()> {
+async fn check_session_directory_writable(runner: &Runner, name: &str) -> Result<()> {
+    runner
+        .podman(
+            &[
+                "exec",
+                name,
+                "node",
+                "-e",
+                "const fs=require('fs');const p=fs.mkdtempSync('/home/dshuser/data/permission-test-');fs.rmdirSync(p)",
+            ],
+            30,
+        )
+        .await?;
+    Ok(())
+}
+
+async fn scenario(
+    controller: &mut Controller,
+    guard: &mut Cleanup,
+    folders: &std::path::Path,
+) -> Result<()> {
     let runner = guard.runner.clone();
     let source =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/releases/manifest.json");
@@ -199,6 +219,12 @@ async fn scenario(controller: &mut Controller, guard: &mut Cleanup) -> Result<()
         "Unauthenticated UI was admitted",
     )?;
     let name = format!("dsh-desktop-{}-harness", guard.owner);
+    let uid = runner.podman(&["exec", &name, "id", "-u"], 30).await?;
+    let gid = runner.podman(&["exec", &name, "id", "-g"], 30).await?;
+    check(
+        uid == b"10001\n" && gid == b"10001\n",
+        "The harness session-volume ownership contract changed",
+    )?;
     runner.podman(&["exec",&name,"node","-e","require('fs').writeFileSync('/home/dshuser/data/desktop-test','persistent-session')"],30).await?;
     let second = controller.restart().await?;
     check(first != second, "Restart did not refresh the startup token")?;
@@ -355,6 +381,7 @@ async fn scenario(controller: &mut Controller, guard: &mut Cleanup) -> Result<()
         read == b"persistent-session",
         "Recovery lost persistent data",
     )?;
+    check_session_directory_writable(&runner, &name).await?;
     check(
         !controller.store.data.join("transaction.json").exists(),
         "Recovery journal was not finalized",
@@ -436,6 +463,7 @@ async fn scenario(controller: &mut Controller, guard: &mut Cleanup) -> Result<()
         read == b"persistent-session",
         "Image rollback did not restore matching session data",
     )?;
+    check_session_directory_writable(&runner, &name).await?;
     let mut retained_migration = false;
     for entry in std::fs::read_dir(&controller.store.data).map_err(Error::io)? {
         let path = entry.map_err(Error::io)?.path();
@@ -492,6 +520,7 @@ async fn scenario(controller: &mut Controller, guard: &mut Cleanup) -> Result<()
         read == b"persistent-session",
         "An interrupted restore with a missing volume did not recover sessions",
     )?;
+    check_session_directory_writable(&runner, &name).await?;
     controller.stop().await?;
     let mut retry = release.clone();
     retry.sequence = failed.sequence + 1;
@@ -521,12 +550,146 @@ async fn scenario(controller: &mut Controller, guard: &mut Cleanup) -> Result<()
         "Retrying backup preparation lost sessions",
     )?;
     controller.stop().await?;
+
+    let first_folder = folders.join("first folder");
+    let second_folder = folders.join("second folder");
+    for (folder, contents) in [(&first_folder, "first"), (&second_folder, "second")] {
+        std::fs::create_dir(folder).map_err(Error::io)?;
+        std::fs::write(folder.join("marker"), contents).map_err(Error::io)?;
+    }
+    let first_path = first_folder
+        .to_str()
+        .ok_or_else(|| Error::new("test", "First test folder path is not UTF-8"))?;
+    let second_path = second_folder
+        .to_str()
+        .ok_or_else(|| Error::new("test", "Second test folder path is not UTF-8"))?;
+    controller.set_data_mount(Some(first_path))?;
+    controller.set_named_mount("projects", Some(first_path))?;
+    controller.set_named_mount("archive", Some(second_path))?;
+    if cfg!(target_os = "macos") {
+        // The explicitly selected test VM must already share the user's home.
+        // This isolated record avoids migrating or stopping a shared machine.
+        controller
+            .store
+            .json("machine.json", &serde_json::json!({"shared_home": true}))?;
+    }
+    controller.start().await?;
+    let marker = runner
+        .podman(&["exec", &name, "cat", "/data/marker"], 30)
+        .await?;
+    check(
+        marker == b"first",
+        "The first host folder was not mounted at /data",
+    )?;
+    check(
+        runner
+            .podman(&["exec", &name, "cat", "/mnt/projects/marker"], 30)
+            .await?
+            == b"first"
+            && runner
+                .podman(&["exec", &name, "cat", "/mnt/archive/marker"], 30)
+                .await?
+                == b"second",
+        "Additional host folders were not mounted at their named destinations",
+    )?;
+    controller.set_data_mount(Some(second_path))?;
+    controller.set_named_mount("projects", Some(second_path))?;
+    controller.set_named_mount("archive", None)?;
+    check(
+        controller.status.restart_required,
+        "Changing the host folder did not request a restart",
+    )?;
+    let marker = runner
+        .podman(&["exec", &name, "cat", "/data/marker"], 30)
+        .await?;
+    check(
+        marker == b"first",
+        "Saving the folder changed the running mount before restart",
+    )?;
+    check(
+        runner
+            .podman(&["exec", &name, "cat", "/mnt/projects/marker"], 30)
+            .await?
+            == b"first"
+            && runner
+                .podman(&["exec", &name, "cat", "/mnt/archive/marker"], 30)
+                .await?
+                == b"second",
+        "Saving additional folders changed the running mounts",
+    )?;
+    controller.restart().await?;
+    let marker = runner
+        .podman(&["exec", &name, "cat", "/data/marker"], 30)
+        .await?;
+    check(
+        marker == b"second",
+        "Restart did not mount the replacement folder at /data",
+    )?;
+    check(
+        runner
+            .podman(&["exec", &name, "cat", "/mnt/projects/marker"], 30)
+            .await?
+            == b"second",
+        "Restart did not apply the replacement named mount",
+    )?;
+    runner
+        .podman(
+            &[
+                "exec",
+                &name,
+                "node",
+                "-e",
+                "if(require('fs').existsSync('/mnt/archive/marker'))process.exit(1)",
+            ],
+            30,
+        )
+        .await?;
+    check(
+        !controller.status.restart_required,
+        "Verified folder change still requires a restart",
+    )?;
+    runner
+        .podman(
+            &[
+                "exec",
+                &name,
+                "node",
+                "-e",
+                "require('fs').writeFileSync('/data/container-write','written')",
+            ],
+            30,
+        )
+        .await?;
+    check(
+        std::fs::read(second_folder.join("container-write")).map_err(Error::io)? == b"written"
+            && !first_folder.join("container-write").exists(),
+        "Container writes did not reach only the replacement host folder",
+    )?;
+    let read = runner
+        .podman(
+            &["exec", &name, "cat", "/home/dshuser/data/desktop-test"],
+            30,
+        )
+        .await?;
+    check(
+        read == b"persistent-session",
+        "Changing the host folder lost persistent sessions",
+    )?;
+    controller.stop().await?;
     Ok(())
 }
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires prepared harness archive and a real supported Podman connection"]
 async fn imports_archives_authenticates_and_preserves_sessions_on_restart_and_recovery() {
     let directory = tempfile::tempdir().unwrap();
+    let folders = if cfg!(target_os = "macos") {
+        tempfile::tempdir_in(
+            std::env::var_os("HOME").expect("HOME is required for macOS host-share tests"),
+        )
+        .expect("create shared test folders inside HOME")
+    } else {
+        tempfile::tempdir().unwrap()
+    };
     let mut runner = Runner {
         podman: std::env::var_os("DSH_TEST_PODMAN")
             .filter(|value| !value.is_empty())
@@ -571,9 +734,10 @@ async fn imports_archives_authenticates_and_preserves_sessions_on_restart_and_re
         owner: controller.settings.owner.clone(),
         images: Vec::new(),
     };
-    let result = scenario(&mut controller, &mut guard).await;
+    let result = scenario(&mut controller, &mut guard, folders.path()).await;
     drop(guard);
     drop(controller);
+    drop(folders);
     drop(directory);
     assert!(
         result.is_ok(),

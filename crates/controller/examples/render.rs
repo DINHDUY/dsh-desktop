@@ -13,6 +13,7 @@ fn main() {
             249,
             &sandbox_controller::compose::NetworkPolicy::default(),
             None,
+            &[],
         )
         .expect("prepare compose")
     );

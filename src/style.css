@@ -17,55 +17,141 @@ main {
   align-items: center;
   padding: 40px 24px;
 }
+/* Content spans the full window width; only prose keeps a readable measure. */
 .setup {
-  width: min(100%, 600px);
+  width: 100%;
+  min-width: 0;
   margin-inline: auto;
 }
-.eyebrow,
 .subtitle,
-#release,
-#updates {
+.supporting,
+#updates,
+#failure-message {
   color: light-dark(#555d6b, #b1b8c5);
   line-height: 1.5;
 }
-.eyebrow {
-  font-size: 13px;
-  margin-bottom: 12px;
+.header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
 }
 h1 {
-  font-size: 32px;
-  font-weight: 500;
-  margin: 0 0 16px;
+  font-size: 24px;
+  font-weight: 600;
+  margin: 0;
+}
+h1:focus-visible {
+  outline: 3px solid light-dark(#476cae, #9dbeff);
+  outline-offset: 3px;
 }
 h2 {
   font-size: 17px;
-  font-weight: 500;
+  font-weight: 600;
   margin: 0;
 }
 .subtitle {
-  margin-bottom: 32px;
+  margin: 6px 0 24px;
+  max-width: 65ch;
 }
+/* The status card is visually stable across state changes: fixed padding,
+   one prominent region, and state derives iconography and accent color. */
 .notice {
   display: flex;
   gap: 14px;
-  align-items: center;
+  align-items: flex-start;
   padding: 20px;
   border: 1px solid light-dark(#d9dee6, #38404d);
+  border-left: 4px solid light-dark(#3c5c9e, #90b4fc);
   border-radius: 12px;
 }
+.notice[data-state="error"] {
+  border-left-color: light-dark(#9c2437, #ffb2bf);
+}
+.notice[data-state="ready"],
+.notice[data-state="stopped"] {
+  border-left-color: light-dark(#1e7a3c, #7fd59a);
+}
+.notice-body {
+  flex: 1;
+  min-width: 0;
+}
 .indicator {
-  width: 10px;
-  height: 10px;
+  width: 12px;
+  height: 12px;
   flex: none;
+  margin-top: 5px;
   border-radius: 50%;
-  background: light-dark(#3c5c9e, #90b4fc);
+  border: 2px solid light-dark(#3c5c9e, #90b4fc);
 }
-#release {
-  font-size: 13px;
+.notice[data-state="error"] .indicator {
+  background: light-dark(#9c2437, #ffb2bf);
+  border-color: light-dark(#9c2437, #ffb2bf);
+}
+.notice[data-state="ready"] .indicator,
+.notice[data-state="stopped"] .indicator {
+  background: light-dark(#1e7a3c, #7fd59a);
+  border-color: light-dark(#1e7a3c, #7fd59a);
+  border-radius: 2px;
+}
+.notice[data-state="activity"] .indicator {
+  animation: spin 1s linear infinite;
+  border-top-color: transparent;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .notice[data-state="activity"] .indicator {
+    animation: none;
+    background: light-dark(#3c5c9e, #90b4fc);
+    border-top-color: light-dark(#3c5c9e, #90b4fc);
+  }
+}
+.supporting {
   margin: 6px 0 0;
+  font-size: 14px;
+  max-width: 65ch;
 }
-#release:empty {
-  display: none;
+.activity {
+  margin: 10px 0 0;
+  font-size: 14px;
+  font-weight: 500;
+}
+.progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+.progress-track {
+  flex: 1 1 120px;
+  max-width: 220px;
+  height: 6px;
+  border-radius: 999px;
+  background: light-dark(#e2e7ef, #2c3545);
+  overflow: hidden;
+}
+.progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: light-dark(#3c5c9e, #90b4fc);
+  transition: width 0.3s ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  .progress-fill {
+    transition: none;
+  }
+}
+#startup-progress-label {
+  margin: 0;
+}
+#release-label {
+  margin: 8px 0 0;
 }
 #error {
   color: light-dark(#9c2437, #ffb2bf);
@@ -75,22 +161,31 @@ h2 {
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
-/* The one-click remediation belongs to the failure alert it resolves. */
-#recover {
-  display: block;
-  margin: 10px 0 0;
+.failure-actions {
+  margin: 12px 0 4px;
 }
-#recover[hidden] {
-  display: none;
+#session-safe {
+  margin: 8px 0 0;
+}
+#what-happened {
+  margin-top: 10px;
+}
+#what-happened[open] summary {
+  margin-bottom: 6px;
+}
+#failure-message {
+  font-size: 13px;
+  overflow-wrap: anywhere;
 }
 .actions {
   display: flex;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
-  margin: 20px 0;
+  margin: 18px 0;
 }
 button {
   font: inherit;
+  min-height: 44px;
   font-size: 14px;
   padding: 11px 16px;
   border: 1px solid light-dark(#b9c3d2, #566278);
@@ -102,9 +197,58 @@ button {
 button:hover {
   background: light-dark(#e9edf5, #2c3545);
 }
+/* One filled primary style stays reserved for the recommended action. */
+button.primary {
+  background: light-dark(#2f4f8f, #7ea4f0);
+  border-color: light-dark(#2f4f8f, #7ea4f0);
+  color: light-dark(#ffffff, #101521);
+  font-weight: 600;
+}
+button.primary:hover {
+  background: light-dark(#27427a, #93b4f5);
+  border-color: light-dark(#27427a, #93b4f5);
+}
+/* Quiet, text-weight secondary actions such as Stop or Clear view. */
+button.quiet {
+  border-color: transparent;
+  background: transparent;
+  color: light-dark(#555d6b, #b1b8c5);
+}
+button.quiet:hover {
+  background: light-dark(#e9edf5, #2c3545);
+  color: inherit;
+}
 button:disabled {
   opacity: 0.55;
+  cursor: default;
+}
+button[aria-busy="true"]:disabled {
   cursor: progress;
+}
+/* Disclosures keep secondary content available without competing weight. */
+.disclosure summary {
+  cursor: pointer;
+  font-size: 14px;
+  padding: 8px 2px;
+  color: light-dark(#555d6b, #b1b8c5);
+  list-style-position: outside;
+}
+#what-happened summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: light-dark(#555d6b, #b1b8c5);
+  list-style-position: outside;
+}
+.disclosure summary:hover {
+  color: inherit;
+}
+#updates {
+  margin: 8px 0 0;
+  font-size: 13px;
+}
+#logs-status {
+  margin: 0;
+  align-self: center;
 }
 :focus-visible {
   outline: 3px solid light-dark(#476cae, #9dbeff);
@@ -121,7 +265,7 @@ hr {
   align-items: flex-start;
   font-size: 14px;
   line-height: 1.5;
-  margin-top: 28px;
+  padding: 4px 0 10px;
 }
 input {
   margin: 4px 0 0;
@@ -131,13 +275,146 @@ input {
 [hidden] {
   display: none;
 }
-.policy h2 {
-  margin-bottom: 8px;
+/* Settings sections are collapsible so the narrow window never overwhelms. */
+.settings-section {
+  border: 1px solid light-dark(#d9dee6, #38404d);
+  border-radius: 10px;
+  padding: 2px 12px;
+  margin: 0 0 12px;
 }
-.policy h3 {
-  font-size: 14px;
+.settings-section > summary {
+  cursor: pointer;
+  font-size: 15px;
   font-weight: 600;
-  margin: 18px 0 6px;
+  padding: 10px 2px;
+  list-style-position: outside;
+}
+.settings-section > summary:hover {
+  color: light-dark(#40485a, #d3d9e4);
+}
+.policy-summary {
+  color: light-dark(#555d6b, #b1b8c5);
+  font-size: 13px;
+  line-height: 1.5;
+  margin: 0 0 8px;
+}
+#policy-section .disclosure {
+  border-top: 1px solid light-dark(#e5e9ef, #333b48);
+}
+#policy-section .disclosure:last-of-type {
+  border-bottom: 1px solid light-dark(#e5e9ef, #333b48);
+}
+.policy-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  margin: 6px 0;
+}
+.policy-table th {
+  text-align: left;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: light-dark(#555d6b, #b1b8c5);
+  padding: 4px 8px 4px 0;
+  border-bottom: 1px solid light-dark(#d9dee6, #38404d);
+}
+.policy-table td {
+  padding: 6px 8px 6px 0;
+  border-bottom: 1px solid light-dark(#eef1f5, #2c333f);
+  overflow-wrap: anywhere;
+  vertical-align: middle;
+}
+.policy-table tbody:empty {
+  display: none;
+}
+.mount-table-wrap {
+  overflow-x: auto;
+}
+.mount-table {
+  min-width: 720px;
+}
+.mount-table input {
+  font: inherit;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid light-dark(#b9c3d2, #566278);
+  border-radius: 8px;
+  color: inherit;
+  background: light-dark(#fff, #202631);
+}
+.mount-name-cell {
+  white-space: nowrap;
+}
+.mount-name-cell input {
+  width: 110px;
+}
+.mount-path {
+  display: flex;
+  gap: 4px;
+  min-width: 220px;
+}
+.mount-path input {
+  flex: 1;
+}
+.mount-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 10px;
+}
+.mount-icon[hidden] {
+  display: none;
+}
+.mount-icon svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.mount-active-path {
+  display: block;
+  color: light-dark(#555d6b, #b1b8c5);
+}
+.mount-restart-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 6px 0;
+}
+.mount-restart-row[data-pending="true"] {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: light-dark(#fff6e0, #38290f);
+}
+.mount-restart-row[data-pending="true"] .policy-note {
+  color: light-dark(#7a4e00, #ffd591);
+  flex: 1;
+}
+/* Columns keep their natural width; action and ports hug the right edge. */
+.policy-table-action {
+  text-align: right;
+  padding-right: 0;
+}
+.policy-table-ports {
+  text-align: left;
+}
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
 }
 .policy-intro,
 .policy-note {
@@ -183,15 +460,31 @@ input {
   padding: 1px 8px;
   flex: none;
 }
-.policy-secondary {
-  color: light-dark(#555d6b, #b1b8c5);
-  overflow-wrap: anywhere;
-}
 .policy-remove {
   font-size: 12px;
   padding: 4px 10px;
   margin-left: auto;
   flex: none;
+}
+/* Compact in-table action buttons without touching the global 44px rule;
+   the accessible name stays the text set in JavaScript. */
+.policy-table-action button {
+  min-height: 30px;
+  padding: 2px 6px;
+}
+.policy-table-action .policy-remove {
+  font-size: 0;
+}
+.policy-table-action .policy-remove::before {
+  content: "✕";
+  font-size: 13px;
+}
+.policy-table-action .policy-promote {
+  font-size: 0;
+}
+.policy-table-action .policy-promote::before {
+  content: "⤓";
+  font-size: 13px;
 }
 .policy-row {
   display: flex;
@@ -253,7 +546,7 @@ input {
 }
 .steps {
   list-style: none;
-  margin: 16px 0 0;
+  margin: 8px 0 0;
   padding: 0;
   display: grid;
   gap: 4px;
@@ -294,6 +587,12 @@ input {
 }
 .log-actions {
   margin: 8px 0;
+  align-items: center;
+}
+.log-actions button {
+  min-height: 36px;
+  padding: 7px 12px;
+  font-size: 13px;
 }
 .log-list {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;

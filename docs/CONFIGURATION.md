@@ -34,6 +34,8 @@ DSH_TEST_PROVIDER=/opt/homebrew/bin/podman-compose
 
 Find your available connection names with `podman system connection list`. The build/test connection does not select the desktop app's machine. macOS and Windows app startup use a dedicated app-owned machine and require the runtime delivery configuration below.
 
+On macOS, the Podman integration test also requires the selected test machine to already share the user's home directory; it tests folder changes without migrating or stopping that machine.
+
 Resource, runtime and release package scripts load `.env` automatically through Node. The Makefile forwards the existing package scripts; it does not globally load `.env`. Real tests read exported process variables, and the Tauri build process needs exported signing variables. The app reads generated resource JSON rather than `.env` directly.
 
 On macOS/Linux, export your configured `.env` before tests or signed builds. Quote values containing spaces and keep the file compatible with shell assignment syntax:
@@ -62,9 +64,19 @@ Hostnames, non-`/32` prefixes, ranges covering the app's own subnet and special-
 
 ## Setup window progress, logs and data mount
 
-While the sandbox starts, the setup window lists each lifecycle step (Podman runtime check, image loading, network isolation, session volume, container start, isolation verification, application health) with its current state. The same window shows a live log feed composed of startup diagnostics and the containers' own output; every line passes through the controller's redaction so startup tokens never reach the interface. When the sandbox is ready, closing the window minimizes it to the system tray — reopen it from the tray icon or quit the app (which also stops the sandbox) from the tray menu.
+While the sandbox starts, the setup window shows the current activity and step-based progress. **Startup details** expands the lifecycle steps; **Technical details** contains the live diagnostic and container log feed. Log lines pass through controller redaction so startup tokens never reach the interface. Pausing or clearing the view does not pause startup or remove persistent sessions. When the sandbox is ready, closing the window minimizes it to the system tray — reopen it from the tray icon or quit the app (which also stops the sandbox) from the tray menu.
 
-The **Settings** tab also exposes an optional host-folder mapping mounted read-write at `/data` inside the sandbox. By default nothing is mapped and the container keeps its own persistent session volume. The mapping must be an existing absolute directory; protected system directories are refused. As with the network policy, saving a folder never restarts a running sandbox: the notice shows a restart-required state and the mount applies only at the next start or explicit restart. The desired folder is persisted in `settings.json` (`data_mount`); `applied_data_mount` records the last verified launch.
+The setup window offers specific recovery actions when these conditions are detected:
+
+| Condition                                          | Action                                                                                                                                                 |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Podman installation needs authorization            | **Continue installation** retries discovery after the OS installer is completed.                                                                       |
+| The compose helper cannot be resolved              | **Install compose helper** retries discovery and helper resolution.                                                                                    |
+| Another Podman machine holds the available VM slot | **Stop the other Podman machine** attempts to stop running non-owned machines, then retries discovery. This explicit action can pause other workloads. |
+
+Other failures remain visible with retry and diagnostic details. Recovery does not automatically stop other machines.
+
+The **Settings** tab exposes optional read-write host-folder mappings in the sandbox. The table has a row for `/data` and each named `/mnt/<name>` mapping, with local folder, status, mount and unmount controls. Enter an absolute path or choose a folder, then select the mount icon; edit an existing row to replace its folder. Use the new-mapping row to add up to 32 named folders, each with a unique name starting with an ASCII letter or digit and containing at most 64 letters, digits, dots, underscores or hyphens. Icons have tooltips describing their actions. An unsaved edit shows the saved and currently active paths; a pending replacement or removal shows the currently active path. When a saved mapping differs from the running container, a notice above the table offers the restart icon to apply it; saving alone does not interrupt a running sandbox. If the sandbox is stopped, saved changes apply at its next start. By default nothing is mapped and the container keeps its own persistent session volume. Each mapping must be an existing absolute local directory; protected system directories and network shares are refused. On macOS, each folder must be inside the user's home directory; the app safely migrates its session volume to a Podman machine with the required home share and retains the previous machine. Restored session-volume roots use the sandbox image's `dshuser` UID and GID (10001); archive contents retain their own ownership. Windows drive paths are translated to the WSL mount path. Linux uses local rootless Podman directly. The legacy folder remains in `settings.json` (`data_mount`); named mappings use `named_mounts`, with applied counterparts recording the last verified launch.
 
 Dependency advisories are gated by `pnpm audit` (`scripts/audit.mjs` plus `audit-policy.json`); any known vulnerability fails the gate, and each policy entry names a maintained transitive dependency with rationale and follow-up. The same entrypoint runs in CI.
 
@@ -181,8 +193,6 @@ Signing secrets may also live in a git-ignored `.credentials` file at the reposi
 With `DSH_DEVELOPMENT=1` and a locally prepared development image manifest, `make build-installer` skips the signed-release prerequisites (GHCR images, update channels and platform signing inputs) and builds a local development installer with updater artifacts disabled. Such installers are unsigned unless `APPLE_SIGNING_IDENTITY` is set (in `.env` or `.credentials`), and they are not publication-ready. Unset `DSH_DEVELOPMENT` to run the full release gates.
 
 ## GitHub variables and secrets
-
-[GitHub Actions setup](GITHUB-ACTIONS-SETUP.md) lists the remaining preparation steps in order (environments, variables, keys, runtime manifests, runner feasibility, acceptance machines, rehearsal, publication).
 
 The release workflow reads one immutable release descriptor prepared on every dispatch. Public release metadata is repository-level GitHub Variables: `DSH_GITHUB_OWNER`, `DSH_GITHUB_REPOSITORY`, `DSH_IMAGE_NAME`, `DSH_SANDBOX_REPOSITORY`, `DSH_SANDBOX_REVISION`, optionally `DSH_SANDBOX_COMPOSE_SHA256`, the five runtime delivery JSON variables `DSH_RUNTIME_MACOS_ARM64`, `DSH_RUNTIME_MACOS_AMD64`, `DSH_RUNTIME_WINDOWS_AMD64`, `DSH_RUNTIME_LINUX_AMD64` and `DSH_RUNTIME_LINUX_ARM64`, the update URLs, both public verification keys and `DSH_RELEASE_SEQUENCE`. The dispatch inputs `native_version`, `container_version` and `publish` select the release versions and whether anything becomes public.
 

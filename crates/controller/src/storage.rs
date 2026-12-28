@@ -50,6 +50,12 @@ pub struct Settings {
     /// The data mount last verified as actually applied at launch.
     #[serde(default)]
     pub applied_data_mount: Option<String>,
+    /// Additional host folders mounted under /mnt by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_mounts: Vec<crate::compose::NamedMount>,
+    /// Additional mounts verified on the last launch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applied_named_mounts: Vec<crate::compose::NamedMount>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -70,6 +76,8 @@ impl Default for Settings {
             migrated_from_ip_only: false,
             data_mount: None,
             applied_data_mount: None,
+            named_mounts: Vec::new(),
+            applied_named_mounts: Vec::new(),
         }
     }
 }
