@@ -10,6 +10,7 @@ import {
 } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { verify as verifyDescriptor } from "./release-descriptor.mjs";
 
 const project = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const targets = [
@@ -247,11 +248,16 @@ export async function metadata(
   publicKey,
   version,
   baseUrl,
+  accepted = targets,
 ) {
   if (new URL(baseUrl).protocol !== "https:")
     throw new Error("Native release assets require HTTPS");
+  if (!Array.isArray(accepted) || accepted.length === 0)
+    throw new Error("Native metadata requires at least one target");
   const platforms = {};
-  for (const target of targets) {
+  for (const target of accepted) {
+    if (!targets.includes(target))
+      throw new Error("Unsupported native release target");
     const record = JSON.parse(
       await readFile(join(directory, `${target}.json`), "utf8"),
     );
@@ -308,7 +314,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       commit: process.env.DSH_DESKTOP_COMMIT,
       version,
     });
-  else if (process.argv[2] === "metadata")
+  else if (process.argv[2] === "metadata") {
+    const { descriptor } = await verifyDescriptor();
     await metadata(
       resolve(process.argv[3]),
       join(project, "dist/native-channel.json"),
@@ -316,8 +323,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       version,
       process.env.DSH_NATIVE_ASSET_BASE_URL ||
         `https://github.com/${process.env.DSH_GITHUB_OWNER}/${process.env.DSH_GITHUB_REPOSITORY}/releases/download/v${version}`,
+      descriptor.native_targets,
     );
-  else
+  } else
     throw new Error(
       "Use native-release.mjs collect|metadata <artifact-directory>",
     );

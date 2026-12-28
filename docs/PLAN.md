@@ -32,6 +32,7 @@ Do not publish without separate authorization and current evidence.
 - Run real Podman and Tauri acceptance for every target and verify the actual installed or unpacked release candidates. The current [acceptance workflow](../.github/workflows/native-acceptance.yml) verifies candidate identity and payload, but its app-level native smoke uses a debug build of the exact source commit; this does not establish installed-candidate behavior.
 - Fail release acceptance on missing, skipped, cancelled, stale or mismatched evidence. Rehearse preparation, build, signing, acceptance and verification without deploying live channels. Keep the prior channels available on any pre-deployment failure.
 - Publish release assets before deploying a single coordinated Pages site containing both verified channels. Re-fetch the public assets and channels, check signatures and identities, compare the live site to the verified artifact, and retain the descriptor and evidence as the release record.
+- A temporary `macos-arm64` or `macos` dispatch may publish only those DMGs and must leave both update channels unchanged. Suspended Windows and Linux jobs are not passing evidence, and a skipped acceptance job does not satisfy real Podman or Tauri acceptance. Restoring `all` returns the five-target gate.
 
 ## Startup experience and accessibility
 

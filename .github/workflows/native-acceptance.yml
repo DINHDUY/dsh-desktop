@@ -23,6 +23,11 @@ on:
         required: true
         type: string
         default: candidates
+      targets:
+        description: JSON array of native targets to accept; omitted targets stay suspended
+        required: false
+        type: string
+        default: '["darwin-aarch64","darwin-x86_64","windows-x86_64","linux-x86_64","linux-aarch64"]'
   # Manual diagnostic entrypoint. It runs the same real acceptance against the
   # pinned sandbox source; release publication never consumes this run's evidence.
   workflow_dispatch:
@@ -70,6 +75,7 @@ jobs:
           - runner: ubuntu-24.04-arm
             target: linux-aarch64
             platform: linux/arm64
+    if: contains(fromJSON(inputs.targets || '["darwin-aarch64","darwin-x86_64","windows-x86_64","linux-x86_64","linux-aarch64"]'), matrix.target)
     runs-on: ${{ matrix.runner }}
     environment: ${{ vars.DSH_ACCEPTANCE_ENVIRONMENT }}
     env:

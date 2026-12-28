@@ -98,7 +98,51 @@ describe("release descriptor", () => {
     );
     expect(checked.descriptor.sandbox.revision).toBe("d".repeat(40));
     expect(checked.descriptor.native_targets).toHaveLength(5);
+    expect(checked.descriptor.update_channels).toBe(true);
+    expect(checked.descriptor.suspended_targets).toBeUndefined();
     expect(serialize(checked.descriptor)).toBe(bytes.toString("utf8"));
+  });
+
+  it("suspends Windows and Linux without publishing a partial update channel", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "dsh-macos-scope-"));
+    try {
+      await copyFile(
+        join(root, "package.json"),
+        join(directory, "package.json"),
+      );
+      const env = {
+        ...descriptorEnv,
+        DSH_NATIVE_TARGETS: "darwin-aarch64",
+        DSH_REQUIRE_ACCEPTANCE: "false",
+      };
+      delete env.DSH_RUNTIME_MACOS_AMD64;
+      delete env.DSH_RUNTIME_WINDOWS_AMD64;
+      delete env.DSH_RUNTIME_LINUX_AMD64;
+      delete env.DSH_RUNTIME_LINUX_ARM64;
+      const result = await prepareDescriptor(env, directory);
+      expect(result.descriptor.native_targets).toEqual(["darwin-aarch64"]);
+      expect(result.descriptor.suspended_targets).toEqual([
+        "darwin-x86_64",
+        "windows-x86_64",
+        "linux-x86_64",
+        "linux-aarch64",
+      ]);
+      expect(result.descriptor.update_channels).toBe(false);
+      expect(
+        result.descriptor.runtime_manifests["windows-x86_64"],
+      ).toBeUndefined();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to skip acceptance for a complete five-target release", async () => {
+    await expect(
+      prepareDescriptor(
+        { ...descriptorEnv, DSH_REQUIRE_ACCEPTANCE: "false" },
+        fixture,
+      ),
+    ).rejects.toThrow("cannot skip acceptance");
   });
 
   it("refuses a descriptor whose bytes conflict with the declared identity", async () => {
@@ -319,5 +363,18 @@ describe("Pages site assembly", () => {
       await readFile(join(fixture, "dist/site/site-manifest.json"), "utf8"),
     );
     expect(site.schema).toBe(1);
+  });
+
+  it("refuses a macOS-only channel as a Pages deployment", async () => {
+    await writeFile(
+      join(fixture, "dist/native-channel.json"),
+      JSON.stringify({
+        version: "1.0.4",
+        platforms: {
+          "darwin-aarch64": { url: "https://x/a", signature: "s" },
+        },
+      }),
+    );
+    await expect(assemble(fixture)).rejects.toThrow("five-target");
   });
 });

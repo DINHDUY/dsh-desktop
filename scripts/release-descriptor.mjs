@@ -21,6 +21,25 @@ const targets = {
 };
 const deliveryPlatform = { MACOS: "darwin", WINDOWS: "win32", LINUX: "linux" };
 
+/** Active native installers. Unset means every target; a list temporarily suspends the rest. */
+export function selectedTargets(env = process.env) {
+  const raw = env.DSH_NATIVE_TARGETS?.trim();
+  if (!raw) return Object.keys(targets);
+  const requested = raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  if (
+    requested.length === 0 ||
+    new Set(requested).size !== requested.length ||
+    requested.some((target) => !targets[target])
+  )
+    throw new Error(
+      "DSH_NATIVE_TARGETS must list each supported native target once",
+    );
+  return Object.keys(targets).filter((target) => requested.includes(target));
+}
+
 function required(env, key) {
   const value = env[key]?.trim();
   if (!value) throw new Error(`Required release input is missing: ${key}`);
@@ -115,8 +134,18 @@ export async function prepare(env = process.env, projectRoot = root) {
       "The checked-out sandbox compose does not match the pinned checksum",
     );
 
+  const active = selectedTargets(env);
+  const suspended = Object.keys(targets).filter(
+    (target) => !active.includes(target),
+  );
+  // A partial dispatch is an explicit suspension, not missing evidence. It must
+  // not replace the coordinated update channels. A complete release still fails
+  // closed when acceptance is skipped.
+  if (env.DSH_REQUIRE_ACCEPTANCE === "false" && suspended.length === 0)
+    throw new Error("A complete five-target release cannot skip acceptance");
   const runtimeManifests = {};
-  for (const [target, key] of Object.entries(targets)) {
+  for (const target of active) {
+    const key = targets[target];
     const manifest = JSON.parse(required(env, `DSH_RUNTIME_${key}`));
     const family = key.split("_")[0];
     validateDelivery(manifest, deliveryPlatform[family]);
@@ -150,7 +179,9 @@ export async function prepare(env = process.env, projectRoot = root) {
     },
     verification_keys: verificationKeys,
     runtime_manifests: runtimeManifests,
-    native_targets: Object.keys(targets),
+    native_targets: active,
+    ...(suspended.length > 0 ? { suspended_targets: suspended } : {}),
+    update_channels: suspended.length === 0,
     image_platforms: ["linux/amd64", "linux/arm64"],
     ...(Number.isSafeInteger(runId) && runId > 0
       ? { workflow_run_id: runId }
@@ -235,6 +266,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const result = await prepare();
     output.push(`descriptor_sha256=${result.identity}`);
     output.push(`publish=${result.descriptor.publish}`);
+    output.push(
+      `native_targets=${JSON.stringify(result.descriptor.native_targets)}`,
+    );
+    output.push(`update_channels=${result.descriptor.update_channels}`);
     summary = `Release descriptor prepared (${result.identity})`;
   } else if (operation === "verify") {
     const result = await verify();

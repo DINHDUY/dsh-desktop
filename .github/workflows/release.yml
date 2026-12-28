@@ -20,6 +20,20 @@ on:
         description: Filesystem-safe container release identifier, such as release-2
         required: true
         type: string
+      native_scope:
+        description: Native installers to build and publish. Windows and Linux are temporarily suspended; macOS Intel is included only by macos.
+        type: choice
+        required: true
+        default: macos-arm64
+        options:
+          - macos-arm64
+          - macos
+          - all
+      require_acceptance:
+        description: Require real Podman and Tauri acceptance before publication. Leave false for the temporary macOS DMG release; no acceptance runner is registered. A complete five-target release cannot skip this.
+        type: boolean
+        required: true
+        default: false
 concurrency:
   group: signed-release
   cancel-in-progress: false
@@ -42,6 +56,8 @@ jobs:
     outputs:
       publish: ${{ steps.descriptor.outputs.publish }}
       descriptor_sha256: ${{ steps.descriptor.outputs.descriptor_sha256 }}
+      native_targets: ${{ steps.descriptor.outputs.native_targets }}
+      update_channels: ${{ steps.descriptor.outputs.update_channels }}
     steps:
       - name: Reject conflicting release options
         if: ${{ inputs.build_only && inputs.publish }}
@@ -68,10 +84,22 @@ jobs:
         run: test "$(git -C source-sandbox rev-parse HEAD)" = "$DSH_SANDBOX_REVISION"
       - name: One version across every manifest, bound to the release request
         run: node scripts/version-check.mjs "${{ inputs.native_version }}"
+      - name: Select the temporary native scope
+        id: scope
+        shell: bash
+        run: |
+          case "${{ inputs.native_scope }}" in
+            macos-arm64) printf 'targets=%s\n' 'darwin-aarch64' >> "$GITHUB_OUTPUT" ;;
+            macos) printf 'targets=%s\n' 'darwin-aarch64,darwin-x86_64' >> "$GITHUB_OUTPUT" ;;
+            all) printf 'targets=\n' >> "$GITHUB_OUTPUT" ;;
+            *) echo "Unsupported native scope" >&2; exit 1 ;;
+          esac
       - name: Create the immutable release descriptor
         id: descriptor
         env:
           DSH_PUBLISH: ${{ inputs.publish }}
+          DSH_NATIVE_TARGETS: ${{ steps.scope.outputs.targets }}
+          DSH_REQUIRE_ACCEPTANCE: ${{ inputs.require_acceptance }}
           DSH_WORKFLOW_RUN_ID: ${{ github.run_id }}
           DSH_SANDBOX_REPOSITORY: ${{ vars.DSH_SANDBOX_REPOSITORY }}
           DSH_SANDBOX_REVISION: ${{ vars.DSH_SANDBOX_REVISION }}
@@ -161,6 +189,7 @@ jobs:
         run: node scripts/image-release.mjs cleanup
   candidates:
     needs: [prepare, images]
+    if: contains(fromJSON(needs.prepare.outputs.native_targets), matrix.target)
     environment: release-signing
     strategy:
       fail-fast: false
@@ -245,7 +274,10 @@ jobs:
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
         run: |
-          [[ -n "$APPLE_CERTIFICATE" && -n "$APPLE_CERTIFICATE_PASSWORD" && -n "$KEYCHAIN_PASSWORD" ]]
+          [[ -n "$APPLE_CERTIFICATE" && -n "$APPLE_CERTIFICATE_PASSWORD" && -n "$KEYCHAIN_PASSWORD" ]] || {
+            echo "release-signing is missing APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, or KEYCHAIN_PASSWORD"
+            exit 1
+          }
           KEYCHAIN="$RUNNER_TEMP/dsh-build.keychain"
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
           security default-keychain -s "$KEYCHAIN"
@@ -268,6 +300,24 @@ jobs:
           pnpm release:configure
           node --env-file-if-exists=.env --env-file-if-exists=.credentials node_modules/@tauri-apps/cli/tauri.js build --config src-tauri/tauri.release.conf.json
           pnpm release:native collect
+      - name: Notarize and staple the macOS DMG
+        if: runner.os == 'macOS'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ vars.DSH_APPLE_TEAM_ID }}
+        run: |
+          [[ -n "$APPLE_ID" && -n "$APPLE_PASSWORD" && -n "$APPLE_TEAM_ID" ]] || {
+            echo "macOS DMG notarization requires APPLE_ID, APPLE_PASSWORD, and DSH_APPLE_TEAM_ID"
+            exit 1
+          }
+          shopt -s nullglob
+          dmgs=(target/release/bundle/dmg/*.dmg)
+          [[ ${#dmgs[@]} -gt 0 ]]
+          for dmg in "${dmgs[@]}"; do
+            xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+            xcrun stapler staple "$dmg"
+          done
       - name: Verify platform-local OS signatures before the candidate leaves this machine
         if: runner.os == 'macOS'
         run: |
@@ -294,7 +344,7 @@ jobs:
           path: dist/native/
           if-no-files-found: error
   acceptance:
-    if: ${{ !inputs.build_only }}
+    if: ${{ !inputs.build_only && inputs.require_acceptance }}
     needs: [prepare, candidates]
     uses: ./.github/workflows/native-acceptance.yml
     with:
@@ -303,10 +353,13 @@ jobs:
       sandbox_repository: ${{ vars.DSH_SANDBOX_REPOSITORY }}
       sandbox_revision: ${{ vars.DSH_SANDBOX_REVISION }}
       candidate_prefix: candidates
+      targets: ${{ needs.prepare.outputs.native_targets }}
     secrets: inherit
   publish:
     needs: [prepare, images, candidates, acceptance]
-    if: ${{ !inputs.build_only && needs.acceptance.result == 'success' && needs.prepare.outputs.publish == 'true' }}
+    # A skipped acceptance job is not success. The temporary macOS DMG path may
+    # publish installer assets only when acceptance was explicitly not required.
+    if: ${{ !cancelled() && !inputs.build_only && needs.prepare.outputs.publish == 'true' && needs.images.result == 'success' && needs.candidates.result == 'success' && (needs.acceptance.result == 'success' || (inputs.require_acceptance == false && needs.acceptance.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -336,25 +389,29 @@ jobs:
       - name: Verify signatures and create native metadata
         run: node scripts/native-release.mjs metadata release-native
       - name: Verify image availability and sign coherent metadata
+        if: ${{ needs.prepare.outputs.update_channels == 'true' }}
         env:
           DSH_CONTAINER_SIGNING_KEY: ${{ secrets.DSH_CONTAINER_SIGNING_KEY }}
         run: node scripts/channel-release.mjs
-      - name: Publish signed native assets after all platform builds and acceptances pass
+      - name: Publish signed native assets for the selected targets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/publish-native.mjs
       - name: Stage update channels after verifying published native assets
+        if: ${{ needs.prepare.outputs.update_channels == 'true' }}
         run: node scripts/publish-native.mjs verify
       - name: Assemble the complete Pages site once
+        if: ${{ needs.prepare.outputs.update_channels == 'true' }}
         run: node scripts/pages-site.mjs assemble
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ needs.prepare.outputs.update_channels == 'true' }}
         with:
           name: dsh-pages-site
           path: dist/site/
           if-no-files-found: error
   pages:
-    needs: publish
-    if: ${{ needs.publish.result == 'success' }}
+    needs: [prepare, publish]
+    if: ${{ needs.publish.result == 'success' && needs.prepare.outputs.update_channels == 'true' }}
     permissions:
       pages: write
       id-token: write

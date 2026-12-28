@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { recordIdentity, verifyArtifact } from "./native-release.mjs";
+import { verify as verifyDescriptor } from "./release-descriptor.mjs";
 
 const channel = JSON.parse(await readFile("dist/native-channel.json", "utf8"));
 const repository = `${process.env.DSH_GITHUB_OWNER}/${process.env.DSH_GITHUB_REPOSITORY}`;
@@ -72,11 +73,22 @@ if (process.argv[2] === "verify") {
   // shows up here as a missing or conflicting record. Recorded distribution
   // files are the only assets that reach the public release.
   // unexpected in the collected directory can ship.
-  const records = await recordIdentity("release-native", {
-    descriptorSha256: process.env.DSH_DESCRIPTOR_SHA256,
-    commit: process.env.DSH_DESKTOP_COMMIT,
-    version: channel.version,
-  });
+  const { descriptor } = await verifyDescriptor();
+  if (
+    descriptor.desktop.version !== channel.version ||
+    !Array.isArray(descriptor.native_targets) ||
+    descriptor.native_targets.length === 0
+  )
+    throw new Error("Native publication does not match the release descriptor");
+  const records = await recordIdentity(
+    "release-native",
+    {
+      descriptorSha256: process.env.DSH_DESCRIPTOR_SHA256,
+      commit: process.env.DSH_DESKTOP_COMMIT,
+      version: channel.version,
+    },
+    descriptor.native_targets,
+  );
   const recorded = new Set(
     records.flatMap((record) => record.files.map((entry) => entry.file)),
   );
@@ -100,7 +112,9 @@ if (process.argv[2] === "verify") {
         "--title",
         `DSH Desktop ${channel.version}`,
         "--notes",
-        "Signed desktop installers and updater artifacts. Sessions remain in the dedicated Podman volume. Network exceptions migrated from the older all-ports list stay disabled as pending entries: open Settings and confirm a protocol and explicit ports for each one before any of them can be allowed.",
+        descriptor.suspended_targets?.length
+          ? `Signed installer for ${descriptor.native_targets.join(", ")}. Temporarily suspended: ${descriptor.suspended_targets.join(", ")}. Update channels were not changed. Sessions remain in the dedicated Podman volume.`
+          : "Signed desktop installers and updater artifacts. Sessions remain in the dedicated Podman volume. Network exceptions migrated from the older all-ports list stay disabled as pending entries: open Settings and confirm a protocol and explicit ports for each one before any of them can be allowed.",
         ...assets,
       ],
       { stdio: "inherit" },
