@@ -23,7 +23,6 @@ on:
         required: true
         type: string
         default: candidates
-    secrets: inherit
   # Manual diagnostic entrypoint. It runs the same real acceptance against the
   # pinned sandbox source; release publication never consumes this run's evidence.
   workflow_dispatch:
