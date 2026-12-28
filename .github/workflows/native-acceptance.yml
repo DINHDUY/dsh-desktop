@@ -49,33 +49,51 @@ env:
   DSH_SANDBOX_REPOSITORY: ${{ inputs.sandbox_repository || github.event.inputs.sandbox_repository }}
   DSH_SANDBOX_REVISION: ${{ inputs.sandbox_revision || github.event.inputs.sandbox_revision }}
 jobs:
+  targets:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - id: select
+        shell: bash
+        env:
+          TARGETS: ${{ inputs.targets || github.event.inputs.targets }}
+          RUNNER_MACOS_ARM64: ${{ vars.DSH_ACCEPTANCE_MACOS_ARM64_RUNNER }}
+          RUNNER_MACOS_AMD64: ${{ vars.DSH_ACCEPTANCE_MACOS_AMD64_RUNNER }}
+          RUNNER_WINDOWS_AMD64: ${{ vars.DSH_ACCEPTANCE_WINDOWS_AMD64_RUNNER }}
+        run: |
+          # `matrix` is not a valid context in a job-level `if`, so build the
+          # acceptance matrix here and consume it with fromJSON downstream.
+          node - <<'NODE' >> "$GITHUB_OUTPUT"
+          const raw = (process.env.TARGETS || "").trim();
+          const defaults = ["darwin-aarch64", "darwin-x86_64", "windows-x86_64", "linux-x86_64", "linux-aarch64"];
+          const requested = raw ? JSON.parse(raw) : defaults;
+          if (!Array.isArray(requested) || requested.some((t) => !defaults.includes(t))) {
+            console.error("targets must be a JSON array of known native targets");
+            process.exit(1);
+          }
+          // macOS acceptance requires dedicated machines or managed bare metal
+          // that expose Apple's virtualization facilities to Podman; GitHub
+          // documents that hosted ARM64 runners lack nested virtualization.
+          // Linux acceptance is provisionally on GitHub-hosted native runners;
+          // record the rootless Podman and headless Tauri feasibility result
+          // before relying on them, and switch to managed Linux VMs otherwise.
+          const defs = {
+            "darwin-aarch64": { runner: process.env.RUNNER_MACOS_ARM64 || "dsh-macos-arm64", platform: "linux/arm64" },
+            "darwin-x86_64": { runner: process.env.RUNNER_MACOS_AMD64 || "dsh-macos-amd64", platform: "linux/amd64" },
+            "windows-x86_64": { runner: process.env.RUNNER_WINDOWS_AMD64 || "dsh-windows-amd64", platform: "linux/amd64" },
+            "linux-x86_64": { runner: "ubuntu-24.04", platform: "linux/amd64" },
+            "linux-aarch64": { runner: "ubuntu-24.04-arm", platform: "linux/arm64" },
+          };
+          const include = [...new Set(requested)].map((target) => ({ target, ...defs[target] }));
+          process.stdout.write(`matrix=${JSON.stringify({ include })}\n`);
+          NODE
   acceptance:
+    needs: targets
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # macOS acceptance requires dedicated machines or managed bare metal
-          # that expose Apple's virtualization facilities to Podman; GitHub
-          # documents that hosted ARM64 runners lack nested virtualization.
-          - runner: ${{ vars.DSH_ACCEPTANCE_MACOS_ARM64_RUNNER || 'dsh-macos-arm64' }}
-            target: darwin-aarch64
-            platform: linux/arm64
-          - runner: ${{ vars.DSH_ACCEPTANCE_MACOS_AMD64_RUNNER || 'dsh-macos-amd64' }}
-            target: darwin-x86_64
-            platform: linux/amd64
-          - runner: ${{ vars.DSH_ACCEPTANCE_WINDOWS_AMD64_RUNNER || 'dsh-windows-amd64' }}
-            target: windows-x86_64
-            platform: linux/amd64
-          # Linux acceptance is provisionally on GitHub-hosted native runners;
-          # record the rootless Podman and headless Tauri feasibility result
-          # before relying on them, and switch to managed Linux VMs otherwise.
-          - runner: ubuntu-24.04
-            target: linux-x86_64
-            platform: linux/amd64
-          - runner: ubuntu-24.04-arm
-            target: linux-aarch64
-            platform: linux/arm64
-    if: contains(fromJSON(inputs.targets || '["darwin-aarch64","darwin-x86_64","windows-x86_64","linux-x86_64","linux-aarch64"]'), matrix.target)
+        include: ${{ fromJSON(needs.targets.outputs.matrix).include }}
     runs-on: ${{ matrix.runner }}
     environment: ${{ vars.DSH_ACCEPTANCE_ENVIRONMENT }}
     env:

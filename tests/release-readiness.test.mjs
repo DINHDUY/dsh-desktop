@@ -255,6 +255,15 @@ describe("build-only release workflow", () => {
     );
     expect(workflow.on.workflow_dispatch.inputs.build_only.default).toBe(false);
     expect(workflow.jobs.acceptance.if).toContain("!inputs.build_only");
+    // GitHub rejects dispatches whose job-level `if` uses the `matrix`
+    // context; matrices must be built in a prior job and consumed via
+    // fromJSON(needs.*.outputs.*).
+    for (const [jobId, job] of Object.entries(workflow.jobs)) {
+      expect(job.if ?? "", `${jobId} job-level if`).not.toContain("matrix.");
+    }
+    expect(workflow.jobs.candidates.strategy.matrix.include).toContain(
+      "fromJSON(needs.prepare.outputs.native_matrix)",
+    );
     expect(workflow.jobs.publish.needs).toContain("acceptance");
     expect(workflow.jobs.publish.if).toContain("!inputs.build_only");
     expect(workflow.jobs.publish.if).toContain(

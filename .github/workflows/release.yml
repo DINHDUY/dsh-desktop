@@ -57,6 +57,7 @@ jobs:
       publish: ${{ steps.descriptor.outputs.publish }}
       descriptor_sha256: ${{ steps.descriptor.outputs.descriptor_sha256 }}
       native_targets: ${{ steps.descriptor.outputs.native_targets }}
+      native_matrix: ${{ steps.scope.outputs.matrix }}
       update_channels: ${{ steps.descriptor.outputs.update_channels }}
     steps:
       - name: Reject conflicting release options
@@ -87,13 +88,41 @@ jobs:
       - name: Select the temporary native scope
         id: scope
         shell: bash
+        env:
+          NATIVE_SCOPE: ${{ inputs.native_scope }}
+          RUNNER_MACOS_ARM64: ${{ vars.DSH_BUILD_MACOS_ARM64_RUNNER }}
+          RUNNER_MACOS_AMD64: ${{ vars.DSH_BUILD_MACOS_AMD64_RUNNER }}
+          RUNNER_WINDOWS_AMD64: ${{ vars.DSH_BUILD_WINDOWS_AMD64_RUNNER }}
+          RUNNER_LINUX_AMD64: ${{ vars.DSH_BUILD_LINUX_AMD64_RUNNER }}
+          RUNNER_LINUX_ARM64: ${{ vars.DSH_BUILD_LINUX_ARM64_RUNNER }}
         run: |
-          case "${{ inputs.native_scope }}" in
-            macos-arm64) printf 'targets=%s\n' 'darwin-aarch64' >> "$GITHUB_OUTPUT" ;;
-            macos) printf 'targets=%s\n' 'darwin-aarch64,darwin-x86_64' >> "$GITHUB_OUTPUT" ;;
-            all) printf 'targets=\n' >> "$GITHUB_OUTPUT" ;;
+          case "$NATIVE_SCOPE" in
+            macos-arm64) targets="darwin-aarch64" ;;
+            macos) targets="darwin-aarch64,darwin-x86_64" ;;
+            all) targets="darwin-aarch64,darwin-x86_64,windows-x86_64,linux-x86_64,linux-aarch64" ;;
             *) echo "Unsupported native scope" >&2; exit 1 ;;
           esac
+          printf 'targets=%s\n' "$targets" >> "$GITHUB_OUTPUT"
+          # `matrix` is not a valid context in a job-level `if`, so build the
+          # candidate matrix here and consume it with fromJSON downstream.
+          node - "$targets" <<'NODE' >> "$GITHUB_OUTPUT"
+          const [targets] = process.argv.slice(2);
+          const defs = {
+            // Hosted native build runners; a signing provider may impose a
+            // stricter machine requirement, in which case switch the label to
+            // a managed self-hosted runner through repository variables.
+            "darwin-aarch64": { runner: process.env.RUNNER_MACOS_ARM64 || "macos-15", architecture: "arm64", platform: "linux/arm64" },
+            "darwin-x86_64": { runner: process.env.RUNNER_MACOS_AMD64 || "macos-15-intel", architecture: "amd64", platform: "linux/amd64" },
+            "windows-x86_64": { runner: process.env.RUNNER_WINDOWS_AMD64 || "windows-2025", architecture: "amd64", platform: "linux/amd64" },
+            "linux-x86_64": { runner: process.env.RUNNER_LINUX_AMD64 || "ubuntu-24.04", architecture: "amd64", platform: "linux/amd64" },
+            "linux-aarch64": { runner: process.env.RUNNER_LINUX_ARM64 || "ubuntu-24.04-arm", architecture: "arm64", platform: "linux/arm64" },
+          };
+          const include = targets
+            .split(",")
+            .filter(Boolean)
+            .map((target) => ({ target, ...defs[target] }));
+          process.stdout.write(`matrix=${JSON.stringify({ include })}\n`);
+          NODE
       - name: Create the immutable release descriptor
         id: descriptor
         env:
@@ -189,35 +218,11 @@ jobs:
         run: node scripts/image-release.mjs cleanup
   candidates:
     needs: [prepare, images]
-    if: contains(fromJSON(needs.prepare.outputs.native_targets), matrix.target)
     environment: release-signing
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Hosted native build runners; a signing provider may impose a
-          # stricter machine requirement, in which case switch the label to a
-          # managed self-hosted runner through repository variables.
-          - runner: ${{ vars.DSH_BUILD_MACOS_ARM64_RUNNER || 'macos-15' }}
-            architecture: arm64
-            target: darwin-aarch64
-            platform: linux/arm64
-          - runner: ${{ vars.DSH_BUILD_MACOS_AMD64_RUNNER || 'macos-15-intel' }}
-            architecture: amd64
-            target: darwin-x86_64
-            platform: linux/amd64
-          - runner: ${{ vars.DSH_BUILD_WINDOWS_AMD64_RUNNER || 'windows-2025' }}
-            architecture: amd64
-            target: windows-x86_64
-            platform: linux/amd64
-          - runner: ${{ vars.DSH_BUILD_LINUX_AMD64_RUNNER || 'ubuntu-24.04' }}
-            architecture: amd64
-            target: linux-x86_64
-            platform: linux/amd64
-          - runner: ${{ vars.DSH_BUILD_LINUX_ARM64_RUNNER || 'ubuntu-24.04-arm' }}
-            architecture: arm64
-            target: linux-aarch64
-            platform: linux/arm64
+        include: ${{ fromJSON(needs.prepare.outputs.native_matrix).include }}
     runs-on: ${{ matrix.runner }}
     env:
       DSH_IMAGE_PLATFORM: ${{ matrix.platform }}
