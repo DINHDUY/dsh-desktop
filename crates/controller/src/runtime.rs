@@ -62,6 +62,18 @@ fn host_home() -> Result<PathBuf> {
     }
     Ok(path)
 }
+fn configure_machine_share(init: &mut Command, shared_home: bool) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if shared_home {
+        let home = host_home()?;
+        init.args(["--volume"])
+            .arg(format!("{}:{}:rw", home.display(), home.display()));
+        return Ok(());
+    }
+    let _ = shared_home;
+    init.args(["--volume", ""]);
+    Ok(())
+}
 pub fn windows_guest_path(path: &str) -> Result<String> {
     let normalized = path.replace('\\', "/");
     let normalized = normalized.strip_prefix("//?/").unwrap_or(&normalized);
@@ -710,12 +722,7 @@ pub async fn discover(
             "--disk-size",
             "60",
         ]);
-        #[cfg(target_os = "macos")]
-        if shared_home {
-            let home = host_home()?;
-            init.args(["--volume"])
-                .arg(format!("{}:{}:rw", home.display(), home.display()));
-        }
+        configure_machine_share(&mut init, shared_home)?;
         init.arg("--image").arg(image).arg(&machine);
         execute(init, 600, &cancel).await?;
     }
@@ -1004,6 +1011,23 @@ pub fn validate_version(version: &str) -> Result<()> {
 #[cfg(test)]
 mod recovery {
     use super::*;
+    #[test]
+    fn machine_has_no_default_host_shares() {
+        let mut init = Command::new("podman");
+        configure_machine_share(&mut init, false).unwrap();
+        let args: Vec<_> = init.as_std().get_args().collect();
+        assert_eq!(args, ["--volume", ""]);
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn machine_shares_only_the_requested_home() {
+        let mut init = Command::new("podman");
+        configure_machine_share(&mut init, true).unwrap();
+        let home = host_home().unwrap();
+        let expected = format!("{}:{}:rw", home.display(), home.display());
+        let args: Vec<_> = init.as_std().get_args().collect();
+        assert_eq!(args, ["--volume", expected.as_str()]);
+    }
     fn machine(name: &str, running: bool) -> serde_json::Value {
         serde_json::json!({"Name": name, "Running": running})
     }
