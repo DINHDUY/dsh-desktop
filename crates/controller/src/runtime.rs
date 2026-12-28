@@ -105,12 +105,12 @@ pub fn container_data_mount_path(path: &Path) -> Result<String> {
     }
     #[cfg(windows)]
     {
-        return windows_guest_path(path.to_str().ok_or_else(|| {
+        windows_guest_path(path.to_str().ok_or_else(|| {
             Error::new(
                 "data_mount_path",
                 "The Windows folder path cannot be represented safely.",
             )
-        })?);
+        })?)
     }
     #[cfg(not(windows))]
     {
